@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+dist/
+*.db
+.env
+dataset/raw/*
+!dataset/raw/.gitkeep
+reports/json/*
+!reports/json/.gitkeep

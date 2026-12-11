@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic
+requests
+sqlalchemy
+psycopg2-binary
+scikit-learn
+celery
+redis
+pytest

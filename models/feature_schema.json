@@ -1,0 +1,7 @@
+{
+  "features": [
+    "hooks_changed", "deps_added", "new_urls", "new_ips", "new_env_access",
+    "new_exec_calls", "new_process_events", "new_file_events",
+    "new_env_events", "new_network_events"
+  ]
+}
