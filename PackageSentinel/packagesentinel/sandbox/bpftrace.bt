@@ -1,0 +1,24 @@
+/*
+ * PackageSentinel syscall telemetry.
+ * Run only on a dedicated analysis VM while one sandbox job is executing.
+ * This captures metadata, not file contents or network payloads.
+ */
+tracepoint:syscalls:sys_enter_execve
+{
+  printf("PS_EVENT|EXECVE|pid=%d|comm=%s|target=%s\n", pid, comm, str(args.filename));
+}
+
+tracepoint:syscalls:sys_enter_openat
+{
+  printf("PS_EVENT|OPENAT|pid=%d|comm=%s|target=%s\n", pid, comm, str(args.filename));
+}
+
+tracepoint:syscalls:sys_enter_connect
+{
+  printf("PS_EVENT|CONNECT|pid=%d|comm=%s|target=fd:%d\n", pid, comm, args.fd);
+}
+
+tracepoint:syscalls:sys_enter_unlinkat
+{
+  printf("PS_EVENT|UNLINKAT|pid=%d|comm=%s|target=%s\n", pid, comm, str(args.pathname));
+}

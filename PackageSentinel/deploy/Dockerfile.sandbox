@@ -1,0 +1,17 @@
+# Build this trusted image on the dedicated Linux analysis worker.
+# Untrusted package archives are mounted read-only at /input and never copied to the host.
+FROM node:20-bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-pip python3-venv python3-setuptools python3-wheel build-essential ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir wheel setuptools \
+    && mkdir -p /opt/packagesentinel /work /tmp/npm-cache \
+    && chmod 1777 /work /tmp /tmp/npm-cache
+COPY packagesentinel/sandbox/entrypoint.py /opt/packagesentinel/entrypoint.py
+
+# The container is started with --user 65534:65534, no capabilities, no network,
+# a read-only root filesystem, and bounded tmpfs mounts by the worker.
+WORKDIR /work

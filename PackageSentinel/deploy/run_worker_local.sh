@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${PACKAGESENTINEL_API_TOKEN:?Set PACKAGESENTINEL_API_TOKEN first}"
+exec sudo --preserve-env=PACKAGESENTINEL_API_TOKEN,PACKAGESENTINEL_DATA_DIR,PACKAGESENTINEL_DOCKER_IMAGE,PACKAGESENTINEL_ENABLE_SANDBOX,PACKAGESENTINEL_BPFTRACE .venv/bin/packagesentinel server --host 127.0.0.1 --port 8765
