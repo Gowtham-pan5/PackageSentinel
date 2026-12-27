@@ -225,16 +225,16 @@ PackageSentinel/
 │   ├── registry/                 # npm and PyPI clients + artifact verification
 │   ├── analysis/                 # archive, static, release diff, runtime risk, engine
 │   ├── sandbox/                  # Docker runner, eBPF bpftrace program
-│   ├── ml_model.py               # optional Random Forest baseline scaffold
+│   ├── ml/                       # dysec_import.py (label-only dataset import), baseline.py (optional RF scaffold)
 │   ├── storage/                  # SQLite evidence store + report history queries
 │   └── reporting/                # PDF report generator
 ├── demos/durabletask_mint_demo/  # standalone classroom demo (durabletask advisory)
 ├── deploy/                       # worker bootstrap and sandbox image
 ├── windows/                      # EXE build and experimental PATH shims
-├── docs/                         # implementation status, security model, testing guide
+├── docs/                         # implementation status, security model, testing guide, DySec dataset integration
 ├── tests/
 ├── scripts/build_demo_report.py
-├── pyproject.toml, requirements.txt
+├── pyproject.toml                # single dependency source (no separate requirements.txt)
 └── README.md
 ```
 
