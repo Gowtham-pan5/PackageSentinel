@@ -60,13 +60,23 @@ RULES = [
     },
     {
         "id": "PS-CREDENTIAL-PATH",
-        "pattern": re.compile(r"(\.ssh|\.aws[/\\]credentials|\.npmrc|\.pypirc|id_rsa|credential|keychain|login data)", re.I),
+        # Real secret locations only. The bare word "credential" is NOT a
+        # finding: legitimate APIs (grpc.ssl_channel_credentials(),
+        # credential=options.credential, auth docs) mention it constantly,
+        # and matching it BLOCKed clean durabletask/grpcio at score 100.
+        "pattern": re.compile(
+            r"(\.ssh[/\\]|\.aws[/\\]credentials|\.config[/\\]gcloud|\.azure[/\\]|"
+            r"\.npmrc|\.pypirc|\.netrc|\.docker[/\\]config\.json|\.kube[/\\]config|"
+            r"id_(?:rsa|ed25519|ecdsa|dsa)\b|private[_-]?key\.(?:pem|key)|"
+            r"service[_-]?account[^\s'\"]*\.json|credentials\.json|keychain|login data)",
+            re.I,
+        ),
         "title": "Potential credential or secret access",
-        "severity": "critical",
+        "severity": "high",
         "confidence": "medium",
-        "description": "The line references a common credential, private-key, or package-manager configuration location/name.",
+        "description": "The line references a common credential, private-key, or package-manager configuration location.",
         "impact": "If the code reads these locations and transmits the contents, developer or CI credentials could be exposed.",
-        "score": 25,
+        "score": 16,
     },
     {
         "id": "PS-ENV-READ",
@@ -90,11 +100,33 @@ def _finding(file_path: str, line_number: int, code: str, rule: dict) -> Finding
     )
 
 
+# Directories that are not part of the installed runtime artifact users
+# execute (tests, vendored third-party code in sdists, examples, fixtures,
+# benchmarks). Findings there dominated false positives (grpcio sdist:
+# 760 findings, mostly third_party/test code). They are excluded from
+# scoring and counted in stats instead; install-time hooks in package.json
+# and setup files at the package root are still inspected.
+NON_RUNTIME_DIRS = {
+    "test", "tests", "testing", "third_party", "third-party", "examples",
+    "example", "fixtures", "benchmark", "benchmarks", "docs", "doc",
+    "samples", "sample", "testdata", "test_data",
+}
+
+
+def _is_non_runtime(path: str) -> bool:
+    parts = [part.lower() for part in path.replace("\\", "/").split("/")[:-1]]
+    return any(part in NON_RUNTIME_DIRS for part in parts)
+
+
 def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
     hooks: dict[str, str] = {}
     inspected_lines = 0
+    excluded_files = 0
     for source in files:
+        if _is_non_runtime(source.path):
+            excluded_files += 1
+            continue
         # npm lifecycle hooks are behavior indicators, not automatic proof of malware.
         if ecosystem == "npm" and source.path.endswith("package.json"):
             try:
@@ -122,11 +154,19 @@ def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding
             for rule in RULES:
                 if rule["pattern"].search(line):
                     findings.append(_finding(source.path, line_number, line, rule))
-    # Avoid repeated duplicate indicators on the same source line/rule.
+    # Dedupe repeated identical indicators (same rule/file/snippet),
+    # keeping the first line reference.
     unique: dict[tuple, Finding] = {}
     for item in findings:
-        key = (item.rule_id, item.file_path, item.line_number, item.code_snippet)
-        unique[key] = item
+        key = (item.rule_id, item.file_path, " ".join((item.code_snippet or "").split()))
+        unique.setdefault(key, item)
     result = list(unique.values())
     counts = dict(Counter(item.severity for item in result))
-    return result, {"files_inspected": len(files), "lines_inspected": inspected_lines, "finding_counts": counts, "lifecycle_hooks": hooks}
+    return result, {
+        "files_inspected": len(files) - excluded_files,
+        "files_excluded_non_runtime": excluded_files,
+        "lines_inspected": inspected_lines,
+        "finding_counts": counts,
+        "findings_by_rule": dict(Counter(item.rule_id for item in result)),
+        "lifecycle_hooks": hooks,
+    }

@@ -1,0 +1,50 @@
+{
+  "artifact_format_version": 2,
+  "feature_columns": [
+    "setup_py_exec_calls",
+    "obfuscated_base64_blobs",
+    "outbound_connect_attempts",
+    "sensitive_file_reads",
+    "spawned_shell_count",
+    "entropy_max_file",
+    "transitive_dep_count",
+    "package_age_days",
+    "maintainer_package_count",
+    "install_script_line_count"
+  ],
+  "calibration_method": "isotonic",
+  "training_prior": 0.5,
+  "n_training_samples": 300,
+  "class_balance": {
+    "benign": 150,
+    "malicious": 150
+  },
+  "training_data_label": "DEMO model: synthetic malicious-like fixtures + synthetic benign fixtures; NOT trained on real malware",
+  "metrics_scope": "synthetic-fixture metrics only (package-disjoint, time-aware held-out split); not real-world detection accuracy",
+  "oof_metrics": {
+    "roc_auc": 1.0,
+    "brier_score": 0.0001394097144601496,
+    "precision_at_0_65": 1.0,
+    "recall_at_0_65": 1.0,
+    "f1_at_0_65": 1.0
+  },
+  "dataset_report": {
+    "n_rows": 300,
+    "benign": 150,
+    "malicious": 150,
+    "malicious_fraction": 0.5,
+    "sources": {
+      "synthetic-benign-fixture": 150,
+      "synthetic-malicious-fixture": 150
+    },
+    "packages": 300
+  },
+  "held_out_synthetic_fixture_metrics": {
+    "roc_auc": 1.0,
+    "brier_score": 2.946666666666656e-07,
+    "precision_at_0_65": 1.0,
+    "recall_at_0_65": 1.0,
+    "f1_at_0_65": 1.0,
+    "n_test": 75
+  }
+}
