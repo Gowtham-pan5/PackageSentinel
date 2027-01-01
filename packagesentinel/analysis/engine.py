@@ -24,7 +24,8 @@ from packagesentinel.analysis.advisory import AdvisoryResult, check_advisory
 from packagesentinel.analysis.archive import read_archive_text_with_stats
 from packagesentinel.analysis.static_analyzer import analyze_files
 from packagesentinel.analysis.diff import compare_findings, dependency_diff
-from packagesentinel.analysis.risk import calculate_risk
+from packagesentinel.analysis.risk import calculate_risk, verdict_basis
+from packagesentinel.analysis.dependency_scan import scan_dependencies
 from packagesentinel.storage.db import EvidenceStore
 
 
@@ -112,6 +113,7 @@ def _resolve_dependency_graph(ecosystem: str, package: str, version: str) -> dic
             "status": result.status.value, "root": result.root, "ecosystem": ecosystem,
             "node_count": len(nodes),
             "nodes": [{"name": n.name, "version": n.version, "depth": n.depth,
+                       "parents": sorted(n.parents),
                        "dependencies": n.dependencies, "peer_dependencies": n.peer_dependencies,
                        "optional": n.optional} for n in nodes],
             "errors": result.errors, "conflicts": result.conflicts,
@@ -124,17 +126,18 @@ def _resolve_dependency_graph(ecosystem: str, package: str, version: str) -> dic
 
 
 
-def _dependency_coverage(graph: dict) -> dict:
+def _dependency_coverage(graph: dict, scan: dict | None = None) -> dict:
     """Explicit dependency-analysis coverage. Resolving/inventorying a
-    dependency is NOT scanning it: transitive nodes are not individually
-    static/sandbox analysed yet, so any package with dependencies reports
-    inventory_only with analyzed_nodes=0. fully_analyzed is only claimed
-    when resolution completed and there is nothing left unscanned."""
+    dependency is NOT scanning it. Without a per-node scan result this
+    reports inventory_only with analyzed_nodes=0; with one, status comes
+    from real per-node outcomes (fully_analyzed only when every resolved
+    dependency was ANALYZED)."""
     nodes = graph.get("nodes") or []
     deps = [n for n in nodes if int(n.get("depth", 0)) > 0]
     direct = sum(1 for n in deps if int(n.get("depth", 0)) == 1)
     transitive = len(deps) - direct
-    analyzed = 0  # per-dependency scanning not implemented; never imply it
+    scan_nodes = (scan or {}).get("nodes") or []
+    analyzed = sum(1 for n in scan_nodes if n.get("status") == "ANALYZED")
     resolution = graph.get("status", "unknown")
     if resolution == "not_run":
         status = "analysis_unavailable"
@@ -142,20 +145,22 @@ def _dependency_coverage(graph: dict) -> dict:
     elif resolution != "complete":
         status = "resolution_failed"
         explanation = ("Dependency resolution was incomplete (errors/conflicts); "
-                       "the tree below is partial and unscanned.")
+                       "the tree below is partial.")
     elif not deps:
         status = "fully_analyzed"
         explanation = "Resolution completed; the package has no dependencies to scan."
-    elif analyzed >= len(deps):
+    elif scan is not None and scan.get("enabled") and analyzed >= len(deps):
         status = "fully_analyzed"
-        explanation = "Every resolved dependency was individually analysed."
+        explanation = "Every resolved dependency was individually static-analysed."
     elif analyzed > 0:
         status = "partially_analyzed"
-        explanation = "Only some resolved dependencies were individually analysed."
+        explanation = (f"{analyzed}/{len(deps)} resolved dependencies were individually "
+                       "static-analysed; the rest failed, were unavailable, or "
+                       "exceeded the scan bound.")
     else:
         status = "inventory_only"
         explanation = ("Dependencies were resolved and inventoried only; no "
-                       "dependency release was individually static/sandbox scanned.")
+                       "dependency release was individually static-analysed.")
     return {
         "status": status,
         "resolution_status": resolution,
@@ -164,7 +169,10 @@ def _dependency_coverage(graph: dict) -> dict:
         "total_dependencies": len(deps),
         "analyzed_nodes": analyzed,
         "inventory_nodes": len(deps),
-        "individual_dependency_scan": analyzed > 0,
+        "individual_dependency_scan": bool(scan and scan.get("enabled") and analyzed > 0),
+        "scan_enabled": bool(scan and scan.get("enabled")),
+        "scan_max_nodes": (scan or {}).get("max_nodes"),
+        "nodes": scan_nodes,
         "errors": graph.get("errors") or [],
         "conflicts": graph.get("conflicts") or [],
         "explanation": explanation,
@@ -262,6 +270,12 @@ class AnalysisEngine:
             "candidate_sha256": None,
             "hash_verification": {"candidate": False, "previous": False},
             "decision": "BLOCK",
+            **verdict_basis(
+                "BLOCK", 100, False,
+                advisory_malicious=True,
+                advisory_ids=[a.id for a in advisory.malicious_advisories],
+                ml={"status": "not_run_advisory_block"},
+                dependency_coverage_status="analysis_unavailable"),
             "risk_score": 100,
             "risk_label": "HIGH",
             "analysis_complete": False,
@@ -346,10 +360,24 @@ class AnalysisEngine:
             pair.previous.dependencies if pair.previous else {}, pair.candidate.dependencies
         )
         dependency_graph = _resolve_dependency_graph(request.ecosystem, request.package, cand.version)
-        coverage = _dependency_coverage(dependency_graph)
+        # Per-dependency static analysis (bounded, advisory-first, never
+        # executes dependency code). Failures stay ANALYSIS_FAILED and
+        # keep coverage incomplete, so ALLOW remains impossible.
+        dep_scan = scan_dependencies(
+            request.ecosystem, dependency_graph, artifact_root,
+            timeout=settings.request_timeout)
+        dep_findings = dep_scan.pop("findings", [])
+        if dep_findings:
+            all_findings = all_findings + dep_findings
+            findings = findings + [f for f in dep_findings
+                                   if f.severity in ("critical", "high")]
+        coverage = _dependency_coverage(dependency_graph, dep_scan)
         dependencies = {**dependencies, "transitive_graph": dependency_graph,
-                        "coverage": "direct diff + transitive resolution (inventory only; "
-                                    "dependencies are not individually scanned)",
+                        "coverage": "direct diff + transitive resolution + bounded "
+                                    "per-dependency static analysis "
+                                    f"(status={coverage['status']}, "
+                                    f"analyzed={coverage['analyzed_nodes']}/"
+                                    f"{coverage['total_dependencies']})",
                         "dependency_coverage": coverage}
         # ALLOW requires dependency evidence to be complete, not merely
         # resolved: inventory_only / resolution_failed / unavailable all
@@ -383,7 +411,7 @@ class AnalysisEngine:
         report_id = uuid4().hex[:12]
         limitations = [
             "Static indicators are heuristic evidence, not proof that a package is malicious.",
-            "Dependencies are resolved and inventoried only (dependency_coverage.status=inventory_only); no dependency release is individually static/sandbox scanned, so packages with dependencies cannot receive ALLOW. Resolution conflicts or failures also force Review.",
+            "Dependency coverage is explicit in dependency_coverage: per-dependency static analysis is bounded and failures/unavailable nodes keep coverage incomplete, so ALLOW requires every resolved dependency to be ANALYZED. Dependencies are never sandbox-executed individually.",
             "Sandbox installation is network-disabled and may fail when build dependencies or package dependencies are not preloaded. A failed or incomplete run is not a clean verdict.",
             "eBPF telemetry is collected on the dedicated Linux worker host. The trace records syscall metadata, not file contents or network payloads.",
             "This prototype performs sandbox installation testing only. It deliberately does not execute package installers on the developer's Windows host.",
@@ -407,6 +435,10 @@ class AnalysisEngine:
         if candidate_archive_warnings or previous_archive_warnings:
             limitations.extend(candidate_archive_warnings + previous_archive_warnings)
 
+        basis = verdict_basis(
+            risk["decision"], risk["risk_score"], risk["analysis_complete"],
+            risk["missing_evidence"], ml=ml,
+            dependency_coverage_status=coverage["status"])
         summary = (
             f"Analysed {request.ecosystem} package {request.package}@{cand.version}. "
             f"Static analysis found {len(findings)} candidate indicators, including runtime evidence where available. "
@@ -423,6 +455,7 @@ class AnalysisEngine:
             "candidate_sha256": cand.sha256,
             "hash_verification": {"candidate": bool(cand.hash_verified), "previous": bool(prev and prev.hash_verified)},
             "decision": risk["decision"],
+            **basis,
             "risk_score": risk["risk_score"],
             "risk_label": risk["risk_label"],
             "analysis_complete": risk["analysis_complete"],

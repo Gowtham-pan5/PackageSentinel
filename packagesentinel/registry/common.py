@@ -12,10 +12,17 @@ import requests
 from packaging.version import InvalidVersion, Version
 
 from .base import RegistryError, ReleaseArtifact
+from .pinned import PinnedHTTPSAdapter
 
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "PackageSentinel-Research/0.1 (+defensive-package-analysis)"})
+# DNS-rebinding defense ON by default: HTTPS connections through this
+# session resolve once, validate every answer is a public IP, and connect
+# to the validated IP with TLS SNI/hostname verification for the original
+# hostname (see pinned.py). Opt out only for local development behind a
+# proxy/mirror via PACKAGESENTINEL_DISABLE_DNS_PINNING=1.
+SESSION.mount("https://", PinnedHTTPSAdapter())
 
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
@@ -28,13 +35,13 @@ ALLOWED_HOSTS = {"files.pythonhosted.org", "pypi.org", "registry.npmjs.org", "re
 ALLOWED_HOST_SUFFIXES = (".pythonhosted.org", ".npmjs.org")
 OSV_ALLOWED_HOSTS = {"api.osv.dev"}
 
-# DNS-rebinding honesty note: this guard is an allowlist plus literal-IP
-# checks. It does NOT resolve-and-pin DNS, so a hostname on the allowlist
-# that is rebound (compromised DNS / hostile resolver) to a private address
-# would still be connected to by the HTTP client -- a TOCTOU gap that
-# remains. The allowlist means attacker-controlled package metadata cannot
-# choose the hostname, which is the threat this closes; it is not a claim
-# that DNS rebinding of pypi.org/npmjs.org/api.osv.dev is solved.
+# DNS-rebinding: the URL guard below is an allowlist plus literal-IP
+# checks. For the requests-based paths in this module (get_json, artifact
+# download) the pinned transport in pinned.py additionally resolves,
+# validates every answer, and connects to the validated IP, closing the
+# validation/connection TOCTOU gap. NOT covered by pinning: the httpx
+# dependency resolver, the advisory fetcher's own session, and pip/npm
+# subprocess downloads -- those retain a rebinding gap (see pinned.py).
 
 
 def _reject_alternate_ip_forms(host: str) -> None:
@@ -65,7 +72,8 @@ def validate_url(url: str, *, allowed_hosts=None, allowed_suffixes=None,
     port, no encoded/unicode/punycode hostname, no alternate IP forms,
     and any literal IP must be a public (global) address -- covering
     loopback, RFC1918, link-local (incl. 169.254.169.254 metadata),
-    reserved and multicast ranges. See DNS-rebinding note above.
+    reserved and multicast ranges. Connection-level DNS pinning for
+    this module's requests paths lives in pinned.py.
     """
     hosts = ALLOWED_HOSTS if allowed_hosts is None else set(allowed_hosts)
     suffixes = ALLOWED_HOST_SUFFIXES if allowed_suffixes is None else tuple(allowed_suffixes)

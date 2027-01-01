@@ -155,8 +155,78 @@ def calculate_risk(findings: list[Finding], runtime: dict, completeness: dict) -
     else:
         reason = (f"Score {score} < 35 but evidence is incomplete "
                   f"({', '.join(missing)}); missing evidence never yields ALLOW.")
+    basis = verdict_basis(decision, score, complete, missing)
     return {"risk_score": score, "risk_label": label, "decision": decision,
+            **basis,
             "analysis_complete": complete, "missing_evidence": missing,
             "score_breakdown": breakdown, "runtime_bonus": runtime_bonus,
             "score_explanation": explanation, "verdict_reason": reason,
             "score_type": "heuristic triage score; not a probability"}
+
+
+def verdict_basis(decision: str, score: int, analysis_complete: bool,
+                  missing_evidence: list | None = None,
+                  advisory_malicious: bool = False,
+                  advisory_ids: list | None = None,
+                  ml: dict | None = None,
+                  dependency_coverage_status: str | None = None) -> dict:
+    """Why the verdict is what it is — the distinction that matters most
+    is a BLOCK confirmed by a known-malicious advisory (evidence exists;
+    static/sandbox analysis was deliberately not run on the artifact)
+    versus a fail-closed REVIEW/INCOMPLETE because evidence is missing.
+    Analysis unavailability must never read as confirmed malware, and a
+    confirmed advisory block must never read as 'analysis unavailable'
+    merely because dependency coverage is analysis_unavailable."""
+    missing = list(missing_evidence or [])
+    ml = ml or {}
+    if ml.get("status") == "scored":
+        ml_text = (f"ML (advisory only, synthetic-fixture demo model) "
+                   f"probability {ml.get('probability')}; "
+                   + ("it escalated ALLOW to REVIEW."
+                      if ml.get("escalated_allow_to_review")
+                      else "it did not change the decision."))
+    elif ml.get("status") == "not_run_advisory_block":
+        ml_text = "ML was not run (advisory block; artifact never downloaded)."
+    else:
+        ml_text = f"ML did not contribute (status: {ml.get('status', 'not_run')})."
+    coverage_text = (f" Dependency coverage: {dependency_coverage_status}."
+                     if dependency_coverage_status else "")
+    if advisory_malicious:
+        basis = "advisory_known_malicious"
+        ids = ", ".join(advisory_ids or []) or "known-malicious advisory"
+        explanation = (
+            f"BLOCK is confirmed by advisory evidence ({ids}): this exact "
+            "release is listed as malicious/compromised, so the artifact was "
+            "not downloaded or executed and static/sandbox/dependency "
+            "analysis was deliberately not run. Coverage fields such as "
+            "analysis_unavailable describe that deliberate non-analysis, "
+            "not uncertainty about the block. " + ml_text)
+    elif decision == "ALLOW":
+        basis = "clean_complete"
+        explanation = (
+            f"ALLOW: score {score} < 35 with complete required evidence; "
+            "no advisory listing. " + ml_text + coverage_text)
+    elif decision == "BLOCK":
+        basis = "evidence_based"
+        explanation = (
+            f"BLOCK from analysed evidence: score {score} >= 70 from "
+            "introduced findings/runtime behaviour (see score_explanation), "
+            "not from an advisory listing. " + ml_text + coverage_text)
+    elif score >= 35:
+        basis = "evidence_based"
+        explanation = (
+            f"REVIEW from analysed evidence: score {score} >= 35; "
+            "suspicious indicators require human review"
+            + (f"; evidence is also incomplete ({', '.join(missing)})."
+               if missing else ".")
+            + " This is suspicion, not confirmed malware. "
+            + ml_text + coverage_text)
+    else:
+        basis = "incomplete_evidence"
+        explanation = (
+            f"REVIEW (fail-closed): score {score} < 35 but required "
+            f"evidence is missing ({', '.join(missing) or 'incomplete analysis'}); "
+            "missing evidence never yields ALLOW. This is NOT a finding "
+            "that the package is malicious. " + ml_text + coverage_text)
+    return {"verdict_basis": basis, "verdict_explanation": explanation,
+            "ml_contribution": ml_text}

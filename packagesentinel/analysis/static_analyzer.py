@@ -311,16 +311,129 @@ _SENSITIVE_PATH = _AST_RULE_META["PS-CREDENTIAL-PATH"]["pattern"]
 
 
 def _ast_finding(path: str, node: ast.AST, rule_id: str, text: str,
-                 lifecycle: bool, detail: str) -> Finding:
+                 lifecycle: bool, detail: str,
+                 confidence: str = "high") -> Finding:
     rule = _AST_RULE_META[rule_id]
     segment = ast.get_source_segment(text, node) or ""
     finding = _finding(path, getattr(node, "lineno", 1),
                        segment.splitlines()[0] if segment else detail,
                        rule, lifecycle=lifecycle)
-    finding.confidence = "high"
+    finding.confidence = confidence
     finding.description += f" Detected by Python AST analysis: {detail}."
     return finding
 
+
+
+# --- Indirect / obfuscated-call AST helpers (v0.3.2) ---------------------
+# Direct calls are high confidence; indirection that a human reviewer
+# would still recognise (getattr with a folded name, aliased builtins,
+# __import__('os').system, decode-then-exec, chr()-built strings) is
+# medium confidence: suspicious, not proof of malice. Benign getattr /
+# base64 / chr use must not fire, so every helper below requires the
+# dangerous name or the exec sink to be statically visible.
+_DANGEROUS_ATTRS = {
+    "eval": "PS-PY-EXEC", "exec": "PS-PY-EXEC", "compile": "PS-PY-EXEC",
+    "__import__": "PS-PY-EXEC",
+    "system": "PS-PY-SUBPROCESS", "popen": "PS-PY-SUBPROCESS",
+    "Popen": "PS-PY-SUBPROCESS", "check_output": "PS-PY-SUBPROCESS",
+    "loads": "PS-PY-PICKLE", "load": "PS-PY-PICKLE",
+}
+_DECODE_CALLS = {
+    "base64.b64decode", "base64.decodebytes", "base64.b32decode",
+    "base64.b85decode", "codecs.decode", "bytes.fromhex",
+    "zlib.decompress", "gzip.decompress", "bz2.decompress",
+    "lzma.decompress",
+}
+_EXEC_SINKS = ("eval", "exec", "compile")
+
+
+def _const_str(node: ast.AST) -> str | None:
+    """Fold a statically-known string: literals, '+' concatenation and
+    chr(<int>) calls / chr() concatenation. None if not foldable."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_str(node.left), _const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and node.func.id == "chr" and len(node.args) == 1 \
+            and isinstance(node.args[0], ast.Constant) \
+            and isinstance(node.args[0].value, int) \
+            and 0 <= node.args[0].value < 0x110000:
+        return chr(node.args[0].value)
+    # ''.join([chr(..), chr(..)]) / ''.join(map(chr, [..]))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+            and node.func.attr == "join" and len(node.args) == 1:
+        sep = _const_str(node.func.value)
+        if sep is None:
+            return None
+        arg = node.args[0]
+        if isinstance(arg, (ast.List, ast.Tuple)):
+            parts = [_const_str(elt) for elt in arg.elts]
+            if all(part is not None for part in parts):
+                return sep.join(parts)  # type: ignore[arg-type]
+        if isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) \
+                and arg.func.id == "map" and len(arg.args) == 2 \
+                and isinstance(arg.args[0], ast.Name) and arg.args[0].id == "chr" \
+                and isinstance(arg.args[1], (ast.List, ast.Tuple)):
+            chars = []
+            for elt in arg.args[1].elts:
+                if not (isinstance(elt, ast.Constant)
+                        and isinstance(elt.value, int)
+                        and 0 <= elt.value < 0x110000):
+                    return None
+                chars.append(chr(elt.value))
+            return sep.join(chars)
+    return None
+
+
+def _is_chr_built(node: ast.AST) -> bool:
+    """True when the expression visibly builds a string from chr()."""
+    return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+               and n.func.id == "chr" for n in ast.walk(node)) \
+        or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join" and bool(node.args)
+            and isinstance(node.args[0], ast.Call)
+            and isinstance(node.args[0].func, ast.Name)
+            and node.args[0].func.id == "map")
+
+
+def _getattr_is_dangerous(call: ast.Call, attr: str) -> bool:
+    """loads/load are ordinary names (json.loads); via getattr they only
+    count when the object hints pickle/marshal or the attribute name was
+    assembled (concatenation/chr) rather than written plainly."""
+    if attr not in ("loads", "load"):
+        return True
+    obj = call.args[0] if call.args else None
+    hint = ""
+    if isinstance(obj, ast.Name):
+        hint = obj.id
+    elif isinstance(obj, ast.Attribute):
+        hint = obj.attr
+    if hint in ("pickle", "marshal", "_pickle", "cPickle"):
+        return True
+    return not (len(call.args) >= 2
+                and isinstance(call.args[1], ast.Constant))
+
+
+def _module_attr_rule(module: str, attr: str) -> str | None:
+    """Rule for <dynamically imported module>.<attr>() — module-aware so
+    import_module('json').loads() and .run() on benign modules don't fire,
+    while import_module('subprocess').run() does."""
+    if attr in ("system", "popen") and module in ("os", "posix", "nt"):
+        return "PS-PY-SUBPROCESS"
+    if attr in ("Popen", "run", "call", "check_call", "check_output") \
+            and module == "subprocess":
+        return "PS-PY-SUBPROCESS"
+    if attr in ("loads", "load", "Unpickler") and module in ("pickle", "marshal", "_pickle"):
+        return "PS-PY-PICKLE"
+    if attr in _EXEC_SINKS and module in ("builtins", "__builtins__"):
+        return "PS-PY-EXEC"
+    if attr == "connect" and module == "socket":
+        return "PS-NETWORK"
+    return None
 
 def _analyze_python_ast(path: str, text: str, lifecycle: bool) -> list[Finding] | None:
     """AST findings for one .py file, or None if it does not parse
@@ -364,16 +477,112 @@ def _analyze_python_ast(path: str, text: str, lifecycle: bool) -> list[Finding] 
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         socket_vars.add(target.id)
+    # Simple single-assignment tracking for indirection:
+    #   e = eval            -> builtin_alias[e] = "eval"
+    #   m = __import__('os') / importlib.import_module('os')
+    #                       -> module_vars[m] = "os"
+    #   x = base64.b64decode(..) -> decode_vars; x = chr(..)+chr(..)
+    #                       -> chr_vars (only relevant feeding exec)
+    builtin_alias: dict[str, str] = {}
+    module_vars: dict[str, str] = {}
+    decode_vars: set[str] = set()
+    chr_vars: set[str] = set()
+
+    def dynamic_module(node: ast.AST) -> str | None:
+        """Module name from __import__('os') / import_module('os')."""
+        if not isinstance(node, ast.Call) or not node.args:
+            return None
+        callee = dotted(node.func)
+        if callee in ("__import__", "importlib.import_module",
+                      "import_module"):
+            return _const_str(node.args[0])
+        return None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 \
+                or not isinstance(node.targets[0], ast.Name):
+            continue
+        target, value = node.targets[0].id, node.value
+        if isinstance(value, ast.Name) and value.id in _EXEC_SINKS + ("__import__", "getattr"):
+            builtin_alias[target] = value.id
+        elif isinstance(value, ast.Attribute) and value.attr in _EXEC_SINKS \
+                and isinstance(value.value, ast.Name) \
+                and value.value.id in ("builtins", "__builtins__"):
+            builtin_alias[target] = value.attr
+        mod = dynamic_module(value)
+        if mod:
+            module_vars[target] = mod
+        if isinstance(value, ast.Call) and dotted(value.func) in _DECODE_CALLS:
+            decode_vars.add(target)
+        if _is_chr_built(value) and _const_str(value) is not None:
+            chr_vars.add(target)
     findings: list[Finding] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = dotted(node.func)
+        # --- Indirect calls (medium confidence) ---
+        indirect = None  # (rule_id, detail)
+        func = node.func
+        if isinstance(func, ast.Call):
+            # getattr(obj, 'ev' + 'al')(...) — folded dangerous name.
+            inner = dotted(func.func)
+            if inner == "getattr" and len(func.args) >= 2:
+                attr = _const_str(func.args[1])
+                if attr in _DANGEROUS_ATTRS and _getattr_is_dangerous(func, attr):
+                    indirect = (_DANGEROUS_ATTRS[attr],
+                                f"getattr() with folded name {attr!r} called immediately")
+        elif isinstance(func, ast.Attribute):
+            # __import__('os').system(..) / import_module('os').system(..)
+            mod = dynamic_module(func.value)
+            if mod and _module_attr_rule(mod, func.attr):
+                indirect = (_module_attr_rule(mod, func.attr),
+                            f"dynamic import of {mod!r} then .{func.attr}()")
+            elif isinstance(func.value, ast.Name) \
+                    and func.value.id in module_vars \
+                    and _module_attr_rule(module_vars[func.value.id], func.attr):
+                indirect = (_module_attr_rule(module_vars[func.value.id], func.attr),
+                            f"{func.value.id} = dynamic import of "
+                            f"{module_vars[func.value.id]!r}, then .{func.attr}()")
+        if indirect is None and name == "getattr" and len(node.args) >= 2:
+            # getattr(x, 'system') even if not called on the same line:
+            # fetching a dangerous callable by folded name is the signal.
+            # Ordinary attributes (getattr(obj, 'name', None)) don't fire.
+            attr = _const_str(node.args[1])
+            if attr in _DANGEROUS_ATTRS and _getattr_is_dangerous(node, attr):
+                indirect = (_DANGEROUS_ATTRS[attr],
+                            f"getattr() fetching dangerous attribute {attr!r} by folded name")
+        if indirect is None and name == "importlib.import_module" and node.args:
+            mod = _const_str(node.args[0])
+            if mod in ("os", "subprocess", "socket", "pickle", "marshal", "pty"):
+                indirect = ("PS-PY-EXEC",
+                            f"importlib.import_module({mod!r}) dynamic import of a sensitive module")
+        if indirect is None and isinstance(func, ast.Name) \
+                and func.id in builtin_alias:
+            indirect = ("PS-PY-EXEC",
+                        f"aliased builtin {func.id} = {builtin_alias[func.id]} called")
+        if indirect is not None:
+            findings.append(_ast_finding(path, node, indirect[0], text,
+                                         lifecycle, indirect[1],
+                                         confidence="medium"))
+            continue
         if name is None:
             continue
         rule_id = detail = None
         if name in ("eval", "exec", "compile", "__import__"):
             rule_id, detail = "PS-PY-EXEC", f"call to {name}()"
+            if name in _EXEC_SINKS and node.args:
+                arg = node.args[0]
+                if isinstance(arg, ast.Call) and dotted(arg.func) in _DECODE_CALLS:
+                    detail += (f" on {dotted(arg.func)}() output "
+                               "(decode-then-execute combination)")
+                elif isinstance(arg, ast.Name) and arg.id in decode_vars:
+                    detail += (f" on decoded variable {arg.id!r} "
+                               "(decode-then-execute combination)")
+                elif _is_chr_built(arg):
+                    detail += " on chr()-built string (obfuscated code)"
+                elif isinstance(arg, ast.Name) and arg.id in chr_vars:
+                    detail += f" on chr()-built string variable {arg.id!r} (obfuscated code)"
         elif name.startswith("subprocess.") or name in (
                 "os.system", "os.popen") or name.startswith(("os.exec", "os.spawn")):
             rule_id, detail = "PS-PY-SUBPROCESS", f"call to {name}()"
