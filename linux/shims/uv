@@ -1,0 +1,7 @@
+#!/bin/sh
+# PackageSentinel install-protection shim for uv (opt-in, PATH-based).
+if python3 -c "import packagesentinel.gate" 2>/dev/null; then
+  exec python3 -m packagesentinel.gate uv "$@"
+fi
+echo "PackageSentinel gate unavailable (packagesentinel not importable); failing closed." >&2
+case "$1" in install|i|add) exit 2;; *) echo "Refusing passthrough without gate." >&2; exit 2;; esac

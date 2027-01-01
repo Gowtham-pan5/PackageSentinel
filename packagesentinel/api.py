@@ -63,6 +63,7 @@ def health():
         "bpftrace_available": bool(shutil.which("bpftrace")),
         "sandbox_image": settings.docker_image,
         "sandbox_enabled": settings.enable_sandbox,
+        "install_protection": __import__("packagesentinel.gate", fromlist=["protection_status"]).protection_status(),
     }
 
 
