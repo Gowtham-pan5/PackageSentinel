@@ -9,3 +9,19 @@ dist/
 *.spec
 .pytest_cache/
 *.egg-info/
+
+# Local runtime / evidence data - never commit
+reports/
+*.db
+
+# Trained model binaries are regenerated from packagesentinel/ml/dataset.py
+# (demo model) or a real training run; keep models/model_card.json and
+# models/validation_metrics.json in git, ignore the binary itself.
+*.joblib
+*.pkl
+
+# Tool caches
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage

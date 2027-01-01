@@ -434,7 +434,7 @@ def submit_scan(
     try:
         package, version = parse_package_spec(req.package_spec, req.ecosystem)
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail="Invalid package specification") from exc
 
     job_id = str(uuid.uuid4())
     isolation = vm_orchestrator.provision_and_dispatch(principal.tenant_id, job_id, req.package_spec)

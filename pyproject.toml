@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "packagesentinel"
-version = "0.2.0"
+version = "0.3.0"
 description = "Version-aware npm and PyPI package security analysis prototype"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -24,7 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 desktop = ["PySide6>=6.7,<7"]
 ml = ["scikit-learn>=1.5,<2", "joblib>=1.4,<2", "numpy>=1.26,<3"]
-dev = ["pytest>=8,<9", "ruff>=0.5,<1", "pyinstaller>=6.5,<7"]
+dev = ["pytest>=8,<9", "ruff>=0.5,<1", "mypy>=1.10,<2", "pyinstaller>=6.5,<7"]
 
 [project.scripts]
 packagesentinel = "packagesentinel.cli:app"
@@ -40,3 +40,26 @@ addopts = "-q"
 
 [tool.setuptools.package-data]
 "packagesentinel.sandbox" = ["*.bt"]
+
+# Ruff is deliberately scoped to what the existing code passes today
+# (syntax + pyflakes, minus pre-existing unused imports). The full
+# E/F/I/UP/B set currently reports ~400 findings (mostly UP006/UP045
+# annotation modernisation, E501 line length, I001 import sorting).
+# Widen `select` and drop the F401 ignore as those are cleaned up;
+# do not widen it before then or CI will fail on pre-existing code.
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F"]
+ignore = ["F401"]  # pre-existing unused imports; remove once cleaned
+
+# Lenient mypy: CI runs it non-blocking (see .github/workflows/ci.yml).
+# The codebase is not fully typed yet; tighten gradually
+# (disallow_untyped_defs etc.) module by module.
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = false
+check_untyped_defs = false
