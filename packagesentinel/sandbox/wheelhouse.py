@@ -23,6 +23,38 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 BUILD_BACKENDS = ("setuptools", "wheel", "hatchling", "flit-core", "poetry-core")
 
+# Official registries are pinned explicitly so a hostile pip.conf/npmrc or
+# environment cannot silently redirect downloads to another index.
+PYPI_INDEX_URL = "https://pypi.org/simple"
+NPM_REGISTRY_URL = "https://registry.npmjs.org"
+
+# Package names/versions come from registry metadata (untrusted). They are
+# passed as subprocess argv (no shell), but a name like "--index-url=..."
+# or "-rrequirements" would be parsed by pip/npm as an option. Validate
+# strictly before any subprocess: no leading '-', no URLs, no path
+# separators, no shell/option metacharacters.
+_PYPI_NAME_RE = re.compile(r"^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])$")
+_NPM_NAME_RE = re.compile(
+    r"^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$"
+)
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.!+_-]*$")
+
+
+def validate_package_spec(name: str, version: str, ecosystem: str) -> str | None:
+    """Return an error string if name/version is unsafe, else None."""
+    if not name or name.startswith("-") or any(c in name for c in "/\\:@ 	;|&$`'\"<>"):
+        # npm scoped names contain one '/' and leading '@'; handled below.
+        if not (ecosystem == "npm" and _NPM_NAME_RE.match(name or "")):
+            return f"Refusing unsafe package name: {name!r}"
+    if ecosystem == "npm":
+        if not _NPM_NAME_RE.match(name):
+            return f"Refusing unsafe npm package name: {name!r}"
+    elif not _PYPI_NAME_RE.match(name) or ".." in name:
+        return f"Refusing unsafe PyPI package name: {name!r}"
+    if version and (version.startswith("-") or not _VERSION_RE.match(version)):
+        return f"Refusing unsafe package version: {version!r}"
+    return None
+
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
@@ -131,6 +163,11 @@ def build_pypi_wheelhouse(
     for name, version, metadata in specs:
         entry = WheelhouseEntry(name=name, version=version, ecosystem="pypi")
         result.entries.append(entry)
+        spec_error = validate_package_spec(name, version, "pypi")
+        if spec_error:
+            entry.error = spec_error
+            result.errors.append(spec_error)
+            continue
         existing = _find_wheel(wheelhouse_dir, name, version) if version else None
         if existing is None:
             spec = f"{name}=={version}" if version else name
@@ -138,6 +175,7 @@ def build_pypi_wheelhouse(
                 python, "-m", "pip", "download",
                 "--only-binary=:all:", "--no-deps", "--no-input",
                 "--disable-pip-version-check",
+                "--index-url", PYPI_INDEX_URL,
                 "-d", str(wheelhouse_dir), spec,
             ]
             try:
@@ -206,6 +244,11 @@ def build_npm_wheelhouse(
         metadata = dict(_node_field(node, "metadata", {}) or {})
         entry = WheelhouseEntry(name=name, version=version, ecosystem="npm")
         result.entries.append(entry)
+        spec_error = validate_package_spec(name, version, "npm")
+        if spec_error:
+            entry.error = spec_error
+            result.errors.append(spec_error)
+            continue
         target = npm_dir / _npm_tarball_name(name, version)
         if target.exists():
             entry.status = "cached"
@@ -214,6 +257,7 @@ def build_npm_wheelhouse(
                 npm, "pack", f"{name}@{version}",
                 "--pack-destination", str(npm_dir),
                 "--ignore-scripts", "--no-audit", "--no-fund",
+                "--registry", NPM_REGISTRY_URL,
             ]
             try:
                 proc = runner(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)

@@ -123,6 +123,54 @@ def _resolve_dependency_graph(ecosystem: str, package: str, version: str) -> dic
                 "conflicts": [], "warnings": []}
 
 
+
+def _dependency_coverage(graph: dict) -> dict:
+    """Explicit dependency-analysis coverage. Resolving/inventorying a
+    dependency is NOT scanning it: transitive nodes are not individually
+    static/sandbox analysed yet, so any package with dependencies reports
+    inventory_only with analyzed_nodes=0. fully_analyzed is only claimed
+    when resolution completed and there is nothing left unscanned."""
+    nodes = graph.get("nodes") or []
+    deps = [n for n in nodes if int(n.get("depth", 0)) > 0]
+    direct = sum(1 for n in deps if int(n.get("depth", 0)) == 1)
+    transitive = len(deps) - direct
+    analyzed = 0  # per-dependency scanning not implemented; never imply it
+    resolution = graph.get("status", "unknown")
+    if resolution == "not_run":
+        status = "analysis_unavailable"
+        explanation = "Dependency resolution did not run; coverage is unknown."
+    elif resolution != "complete":
+        status = "resolution_failed"
+        explanation = ("Dependency resolution was incomplete (errors/conflicts); "
+                       "the tree below is partial and unscanned.")
+    elif not deps:
+        status = "fully_analyzed"
+        explanation = "Resolution completed; the package has no dependencies to scan."
+    elif analyzed >= len(deps):
+        status = "fully_analyzed"
+        explanation = "Every resolved dependency was individually analysed."
+    elif analyzed > 0:
+        status = "partially_analyzed"
+        explanation = "Only some resolved dependencies were individually analysed."
+    else:
+        status = "inventory_only"
+        explanation = ("Dependencies were resolved and inventoried only; no "
+                       "dependency release was individually static/sandbox scanned.")
+    return {
+        "status": status,
+        "resolution_status": resolution,
+        "direct_dependencies": direct,
+        "transitive_dependencies": transitive,
+        "total_dependencies": len(deps),
+        "analyzed_nodes": analyzed,
+        "inventory_nodes": len(deps),
+        "individual_dependency_scan": analyzed > 0,
+        "errors": graph.get("errors") or [],
+        "conflicts": graph.get("conflicts") or [],
+        "explanation": explanation,
+    }
+
+
 def _ml_assessment(candidate_files, findings, runtime_events, dependency_count) -> dict:
     """Demo-model probability as advisory evidence only. The bundled model is
     trained on synthetic fixtures (see models/model_card.json), so it may
@@ -221,6 +269,7 @@ class AnalysisEngine:
             "dependency_changes": {"added": {}, "removed": {}, "changed": {},
                                    "previous_count": 0, "candidate_count": 0,
                                    "coverage": "not-collected-advisory-block"},
+            "dependency_coverage": _dependency_coverage({"status": "not_run", "nodes": []}),
             "static_summary": {"candidate": {"files_inspected": 0, "lines_inspected": 0, "finding_counts": {}},
                                "previous": {"files_inspected": 0, "lines_inspected": 0, "finding_counts": {}},
                                "candidate_archive_warnings": [], "previous_archive_warnings": []},
@@ -297,9 +346,16 @@ class AnalysisEngine:
             pair.previous.dependencies if pair.previous else {}, pair.candidate.dependencies
         )
         dependency_graph = _resolve_dependency_graph(request.ecosystem, request.package, cand.version)
+        coverage = _dependency_coverage(dependency_graph)
         dependencies = {**dependencies, "transitive_graph": dependency_graph,
-                        "coverage": "direct diff + transitive resolution"}
-        dependency_tree_complete = dependency_graph["status"] == "complete"
+                        "coverage": "direct diff + transitive resolution (inventory only; "
+                                    "dependencies are not individually scanned)",
+                        "dependency_coverage": coverage}
+        # ALLOW requires dependency evidence to be complete, not merely
+        # resolved: inventory_only / resolution_failed / unavailable all
+        # keep dependency_tree_complete False, so calculate_risk can
+        # never return ALLOW for a package with unscanned dependencies.
+        dependency_tree_complete = coverage["status"] == "fully_analyzed"
         completeness = {
             "candidate_artifact_verified": bool(cand.hash_verified),
             "previous_artifact_verified": bool(prev and prev.hash_verified),
@@ -308,6 +364,8 @@ class AnalysisEngine:
             "ebpf_candidate": (candidate_runtime or {}).get("ebpf_status") == "completed",
             "ebpf_previous": (previous_runtime or {}).get("ebpf_status") == "completed",
             "dependency_tree_complete": dependency_tree_complete,
+            "dependency_resolution_complete": dependency_graph["status"] == "complete",
+            "dependency_coverage_status": coverage["status"],
             "static_archive_inspection_complete": not candidate_archive_warnings and not previous_archive_warnings,
             "sandbox_requested": sandbox_requested,
             "advisory_checked": candidate_advisory.checked,
@@ -325,7 +383,7 @@ class AnalysisEngine:
         report_id = uuid4().hex[:12]
         limitations = [
             "Static indicators are heuristic evidence, not proof that a package is malicious.",
-            "Transitive dependencies are resolved and inventoried, but each transitive release is not yet individually static/sandbox scanned; resolution conflicts or failures force Review.",
+            "Dependencies are resolved and inventoried only (dependency_coverage.status=inventory_only); no dependency release is individually static/sandbox scanned, so packages with dependencies cannot receive ALLOW. Resolution conflicts or failures also force Review.",
             "Sandbox installation is network-disabled and may fail when build dependencies or package dependencies are not preloaded. A failed or incomplete run is not a clean verdict.",
             "eBPF telemetry is collected on the dedicated Linux worker host. The trace records syscall metadata, not file contents or network payloads.",
             "This prototype performs sandbox installation testing only. It deliberately does not execute package installers on the developer's Windows host.",
@@ -370,6 +428,7 @@ class AnalysisEngine:
             "analysis_complete": risk["analysis_complete"],
             "completeness": {**completeness, "missing_evidence": risk["missing_evidence"], "score_type": risk["score_type"]},
             "dependency_changes": dependencies,
+            "dependency_coverage": coverage,
             "static_summary": {"candidate": candidate_stats, "previous": previous_stats,
                                "candidate_archive_warnings": candidate_archive_warnings,
                                "previous_archive_warnings": previous_archive_warnings,

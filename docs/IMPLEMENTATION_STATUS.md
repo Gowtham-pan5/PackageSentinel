@@ -1,4 +1,4 @@
-# Implementation status - 0.3.0 (1 January 2027)
+# Implementation status - 0.3.1 (1 January 2027)
 
 ## Implemented and tested
 

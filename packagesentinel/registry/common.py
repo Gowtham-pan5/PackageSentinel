@@ -26,46 +26,87 @@ MAX_REDIRECTS = 5
 # SSRF client against localhost, LAN services or cloud metadata endpoints.
 ALLOWED_HOSTS = {"files.pythonhosted.org", "pypi.org", "registry.npmjs.org", "registry.yarnpkg.com"}
 ALLOWED_HOST_SUFFIXES = (".pythonhosted.org", ".npmjs.org")
+OSV_ALLOWED_HOSTS = {"api.osv.dev"}
+
+# DNS-rebinding honesty note: this guard is an allowlist plus literal-IP
+# checks. It does NOT resolve-and-pin DNS, so a hostname on the allowlist
+# that is rebound (compromised DNS / hostile resolver) to a private address
+# would still be connected to by the HTTP client -- a TOCTOU gap that
+# remains. The allowlist means attacker-controlled package metadata cannot
+# choose the hostname, which is the threat this closes; it is not a claim
+# that DNS rebinding of pypi.org/npmjs.org/api.osv.dev is solved.
 
 
-def validate_registry_url(url: str, *, artifact: bool = False) -> str:
-    """Validate a registry-supplied URL before any request is made.
+def _reject_alternate_ip_forms(host: str) -> None:
+    """Reject 0x7f000001, 2130706433, 0177.0.0.1, 127.1 style hosts.
 
-    Requires HTTPS, an allowlisted registry host, no embedded credentials,
-    and rejects localhost/.local names plus any literal IP that is not a
-    public (global) address -- covering loopback, RFC1918, link-local
-    (incl. 169.254.169.254 cloud metadata), reserved and multicast ranges.
-    Hostnames are additionally constrained by the allowlist, so DNS names
-    outside the registries can never be reached through this path.
+    Browsers/libc inet_aton accept hex, octal, decimal-integer and
+    short forms; ipaddress does not, so without this they would slip
+    past the literal-IP check (the allowlist would still reject them,
+    but defence in depth + clear errors)."""
+    labels = host.split(".")
+    def numeric(label: str) -> bool:
+        return bool(re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9]+", label))
+    if labels and all(numeric(label) for label in labels):
+        canonical = (
+            len(labels) == 4
+            and all(re.fullmatch(r"0|[1-9][0-9]*", label) and int(label) <= 255
+                    for label in labels)
+        )
+        if not canonical:
+            raise RegistryError(f"Refusing non-canonical IP host form: {host}")
+
+
+def validate_url(url: str, *, allowed_hosts=None, allowed_suffixes=None,
+                 kind: str = "registry") -> str:
+    """Validate an untrusted remote URL before any request is made.
+
+    HTTPS only, host allowlisted, no embedded credentials, no non-443
+    port, no encoded/unicode/punycode hostname, no alternate IP forms,
+    and any literal IP must be a public (global) address -- covering
+    loopback, RFC1918, link-local (incl. 169.254.169.254 metadata),
+    reserved and multicast ranges. See DNS-rebinding note above.
     """
+    hosts = ALLOWED_HOSTS if allowed_hosts is None else set(allowed_hosts)
+    suffixes = ALLOWED_HOST_SUFFIXES if allowed_suffixes is None else tuple(allowed_suffixes)
     if not url or any(ch in url for ch in "\x00\r\n "):
-        raise RegistryError("Registry URL is empty or contains illegal characters")
+        raise RegistryError("URL is empty or contains illegal characters")
     parsed = urlparse(url)
     if parsed.scheme != "https":
-        raise RegistryError(f"Refusing non-HTTPS registry URL: {parsed.scheme or '(none)'}")
+        raise RegistryError(f"Refusing non-HTTPS {kind} URL: {parsed.scheme or '(none)'}")
     if parsed.username or parsed.password:
-        raise RegistryError("Refusing registry URL with embedded credentials")
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host:
-        raise RegistryError("Registry URL has no host")
+        raise RegistryError(f"Refusing {kind} URL with embedded credentials")
+    raw_host = parsed.hostname or ""
+    if not raw_host:
+        raise RegistryError(f"{kind} URL has no host")
+    if not raw_host.isascii() or "%" in raw_host or "_" in raw_host:
+        raise RegistryError(f"Refusing encoded/unicode {kind} host: {raw_host!r}")
+    host = raw_host.lower().rstrip(".")
+    if ".." in host or host.startswith((".", "-")) or ".xn--" in host or host.startswith("xn--"):
+        raise RegistryError(f"Refusing malformed/punycode {kind} host: {host}")
     try:
         port = parsed.port
     except ValueError:
-        raise RegistryError("Registry URL has an invalid port") from None
+        raise RegistryError(f"{kind} URL has an invalid port") from None
     if port not in (None, 443):
-        raise RegistryError("Refusing registry URL with non-standard port")
+        raise RegistryError(f"Refusing {kind} URL with non-standard port")
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
-        raise RegistryError(f"Refusing local registry host: {host}")
+        raise RegistryError(f"Refusing local {kind} host: {host}")
+    _reject_alternate_ip_forms(host)
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         ip = None
     if ip is not None and not ip.is_global:
-        raise RegistryError(f"Refusing non-public registry IP: {host}")
-    if host not in ALLOWED_HOSTS and not host.endswith(ALLOWED_HOST_SUFFIXES):
-        kind = "artifact" if artifact else "registry"
+        raise RegistryError(f"Refusing non-public {kind} IP: {host}")
+    if host not in hosts and not (suffixes and host.endswith(suffixes)):
         raise RegistryError(f"Refusing {kind} URL on non-allowlisted host: {host}")
     return url
+
+
+def validate_registry_url(url: str, *, artifact: bool = False) -> str:
+    """Backward-compatible wrapper for registry/artifact URLs."""
+    return validate_url(url, kind="artifact" if artifact else "registry")
 
 
 def _get_validated(url: str, *, artifact: bool = False, **kwargs):
