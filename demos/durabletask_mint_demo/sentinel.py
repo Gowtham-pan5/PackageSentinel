@@ -19,7 +19,7 @@ INDICATORS = (
 
 def report_file():
     Path("reports").mkdir(exist_ok=True)
-    return Path("reports") / f"report-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json"
+    return Path("reports") / f"report-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
 
 def inspect_wheel(path: Path):
     findings, count = [], 0

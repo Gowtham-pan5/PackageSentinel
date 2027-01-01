@@ -1,6 +1,6 @@
 # PackageSentinel
 
-**Version-aware package security analysis for npm and PyPI - research prototype v0.1.0**
+**Version-aware package security analysis for npm and PyPI - research prototype v0.2.0**
 
 PackageSentinel compares a candidate release (`N`) with its immediate predecessor (`N-1`), inspects source and metadata changes, installs both releases in isolated Linux sandboxes, compares eBPF-observed behaviour, calculates a heuristic risk score, and generates a line-level PDF evidence report.
 
@@ -22,7 +22,13 @@ PackageSentinel compares a candidate release (`N`) with its immediate predecesso
 - Runtime event comparison between `N-1` and `N`.
 - Heuristic risk engine with `ALLOW`, `REVIEW`, `BLOCK` decisions.
 - SQLite evidence store, JSON evidence and PDF report generation.
-- Optional, untrained Random Forest baseline module; it is not used for verdicts by default.
+- OSV advisory check before download: known-malicious releases BLOCK without the artifact being downloaded.
+- Transitive dependency resolution for PyPI and npm, wired into the report inventory and completeness gate.
+- Offline wheelhouse builder and bubblewrap-isolated disposable install runner.
+- eBPF probe (exec/connect/openat/unlinkat, cgroup-gated) with libbpf loader / bpftrace fallback; see `ebpf/README.md`.
+- Calibrated Random Forest demo model (synthetic fixtures only, see `models/model_card.json`); advisory evidence only.
+- Tenant-isolated production gateway with real job execution (`packagesentinel/production_gateway.py`).
+- See `docs/IMPLEMENTATION_STATUS.md` for exactly what is implemented, what needs a worker VM, and what is still future work.
 - Tests and an illustrative PDF report built from synthetic source text (not executed).
 
 ## Architecture
@@ -225,16 +231,16 @@ PackageSentinel/
 │   ├── registry/                 # npm and PyPI clients + artifact verification
 │   ├── analysis/                 # archive, static, release diff, runtime risk, engine
 │   ├── sandbox/                  # Docker runner, eBPF bpftrace program
-│   ├── ml/                       # dysec_import.py (label-only dataset import), baseline.py (optional RF scaffold)
+│   ├── ml_model.py               # optional Random Forest baseline scaffold
 │   ├── storage/                  # SQLite evidence store + report history queries
 │   └── reporting/                # PDF report generator
 ├── demos/durabletask_mint_demo/  # standalone classroom demo (durabletask advisory)
 ├── deploy/                       # worker bootstrap and sandbox image
 ├── windows/                      # EXE build and experimental PATH shims
-├── docs/                         # implementation status, security model, testing guide, DySec dataset integration
+├── docs/                         # implementation status, security model, testing guide
 ├── tests/
 ├── scripts/build_demo_report.py
-├── pyproject.toml                # single dependency source (no separate requirements.txt)
+├── pyproject.toml, requirements.txt
 └── README.md
 ```
 

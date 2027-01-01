@@ -57,8 +57,13 @@ class NpmRegistry:
                 "scripts": info.get("scripts") or {},
                 "engines": info.get("engines") or {},
                 "deprecated": info.get("deprecated"),
+                "optional_dependencies": dict(info.get("optionalDependencies") or {}),
+                "peer_dependencies": dict(info.get("peerDependencies") or {}),
+                "plain_dependency_names": sorted((info.get("dependencies") or {}).keys()),
             },
-            dependencies={**(info.get("dependencies") or {}), **(info.get("optionalDependencies") or {})},
+            # Optional dependencies are metadata, not plain dependencies:
+            # they must not block dependency-tree completeness by themselves.
+            dependencies=dict(info.get("dependencies") or {}),
         )
 
     def resolve_pair(self, package: str, version: str | None = None) -> ReleasePair:
@@ -68,12 +73,28 @@ class NpmRegistry:
         candidate_version = version or tags.get("latest")
         if not candidate_version or candidate_version not in versions:
             raise RegistryError(f"Requested npm version {candidate_version!r} was not found for {package}")
-        ordered = sorted(versions.keys(), key=semver_key)
-        try:
-            idx = ordered.index(candidate_version)
-        except ValueError:
-            idx = -1
-        previous_version = ordered[idx - 1] if idx > 0 else None
+        previous_version = previous_stable_version(versions.keys(), candidate_version)
         candidate = self._artifact(package, candidate_version, versions[candidate_version])
         previous = self._artifact(package, previous_version, versions[previous_version]) if previous_version else None
         return ReleasePair(previous=previous, candidate=candidate)
+
+
+def _is_prerelease(value: str) -> bool:
+    match = _SEMVER.fullmatch(value[1:] if value.startswith("v") else value)
+    return bool(match and match.group(4))
+
+
+def previous_stable_version(versions, candidate_version: str) -> str | None:
+    """Previous stable npm release (skip prereleases unless candidate is one)."""
+    candidate_key = semver_key(candidate_version)
+    if candidate_key[0] == -1:
+        return None
+    allow_prerelease = _is_prerelease(candidate_version)
+    earlier = [
+        value for value in versions
+        if value != candidate_version
+        and semver_key(value)[0] != -1
+        and semver_key(value) < candidate_key
+        and (allow_prerelease or not _is_prerelease(value))
+    ]
+    return max(earlier, key=semver_key) if earlier else None
