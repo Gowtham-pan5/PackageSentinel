@@ -103,6 +103,15 @@ def parse_install_command(tool: str, argv: list[str]) -> ParsedInstall:
         return ParsedInstall(supported=False, reason=f"unknown tool {tool}",
                              passthrough_args=argv)
     args = argv
+    # Bulk/manifest installs execute hooks for many packages at once and
+    # cannot be gated package-by-package: fail closed, never passthrough.
+    bulk = {("npm", "ci"), ("yarn", "install"), ("poetry", "install"),
+            ("uv", "sync"), ("pip", "download"), ("pip3", "download"),
+            ("pnpm", "fetch"), ("npm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx")}
+    if args and (tool, args[0]) in bulk:
+        return _unsupported(ecosystem,
+                            f"{tool} {args[0]} is a bulk/manifest install and is not gated",
+                            argv)
     if tool == "uv" and args[:2] == ["pip", "install"]:
         rest = args[2:]
     elif args and args[0] in INSTALL_VERBS[tool]:

@@ -167,3 +167,13 @@ def test_requirements_parse_and_hostile_lines():
     assert by_name["uvicorn"]["extras"] == ["standard"]
     assert any("index-url" in w for w in parsed["warnings"])
     assert any("direct-URL" in w for w in parsed["warnings"])
+
+def test_dependency_findings_scored_as_persistent():
+    from packagesentinel.analysis.risk import score_findings
+    from packagesentinel.models import Finding
+    findings = [Finding(rule_id="PS-NODE-FS", title="t", severity="high",
+                        file_path=f"dependency:p{i}@1/index.js", line_number=1, confidence="high", description="d", potential_impact="i",
+                        introduced_in_candidate=False, score=16)
+                for i in range(50)]
+    score, _ = score_findings(findings)
+    assert score < 35

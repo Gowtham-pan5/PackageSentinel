@@ -1,7 +1,6 @@
 #!/bin/sh
-# PackageSentinel install-protection shim for yarn (opt-in, PATH-based).
-if python3 -c "import packagesentinel.gate" 2>/dev/null; then
-  exec python3 -m packagesentinel.gate yarn "$@"
-fi
-echo "PackageSentinel gate unavailable (packagesentinel not importable); failing closed." >&2
-case "$1" in install|i|add) exit 2;; *) echo "Refusing passthrough without gate." >&2; exit 2;; esac
+# PackageSentinel gate shim for yarn (fail closed)
+PY="${PACKAGESENTINEL_PYTHON:-}"
+[ -z "$PY" ] && [ -x "$HOME/.local/share/packagesentinel/venv/bin/python" ] && PY="$HOME/.local/share/packagesentinel/venv/bin/python"
+[ -z "$PY" ] && PY=python3
+exec "$PY" -m packagesentinel.gate yarn "$@"

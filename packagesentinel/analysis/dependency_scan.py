@@ -171,6 +171,12 @@ def scan_dependencies(
             node_findings, _summary = analyzer(files, ecosystem)
             for finding in node_findings:
                 finding.file_path = f"dependency:{node['name']}@{node['version']}/{finding.file_path}"
+                # Absolute per-dependency findings are not an N vs N-1 diff:
+                # score them as persistent evidence (capped, low weight) so
+                # a large clean tree (e.g. express, 70 deps) cannot saturate
+                # to BLOCK from ordinary library code. Advisory-malicious
+                # dependency findings above remain introduced/critical.
+                finding.introduced_in_candidate = False
                 findings.append(finding)
             record["status"] = "ANALYZED"
             record["findings_count"] = len(node_findings)

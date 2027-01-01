@@ -119,3 +119,11 @@ def test_protection_status_shape():
     s = protection_status()
     assert set(s) >= {"shims_installed", "shim_dir", "tools_covered", "active", "bypasses"}
     assert s["bypasses"]
+
+def test_bulk_installs_fail_closed():
+    from packagesentinel.gate import parse_install_command
+    for tool, argv in [("npm", ["ci"]), ("yarn", ["install"]),
+                       ("poetry", ["install"]), ("uv", ["sync"]),
+                       ("pip", ["download", "requests"]), ("npm", ["exec", "cowsay"])]:
+        parsed = parse_install_command(tool, argv)
+        assert not parsed.supported, (tool, argv)
