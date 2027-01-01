@@ -99,3 +99,16 @@ do or has **not** verified, so results are never overstated. See
   by registry pinning, strict spec validation and hash verification.
 - Python AST detection is call-name based (no data-flow); getattr
   indirection and aliased builtins can evade it.
+
+## v0.3.2 notes
+
+- DNS pinning covers the requests paths in registry/common.py (metadata +
+  artifact download): resolve, validate every address, connect to the
+  validated IP with SNI/hostname verification. The httpx resolver, the
+  advisory session and pip/npm subprocess downloads are NOT pinned and
+  retain a DNS-rebinding TOCTOU gap.
+- Transitive dependencies now get per-node advisory + static analysis
+  (bounded, default 50 nodes, sequential, static only - no per-dependency
+  sandbox). Large trees report partially_analyzed.
+- Every report carries verdict_basis distinguishing advisory-confirmed
+  BLOCK from fail-closed incomplete evidence.

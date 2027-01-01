@@ -1,6 +1,6 @@
 # PackageSentinel
 
-**Version-aware package security analysis for npm and PyPI - research prototype v0.3.1**
+**Version-aware package security analysis for npm and PyPI - research prototype v0.3.2**
 
 PackageSentinel compares a candidate release (`N`) with its immediate predecessor (`N-1`), inspects source and metadata changes, installs both releases in isolated Linux sandboxes, compares eBPF-observed behaviour, calculates a heuristic risk score, and generates a line-level PDF evidence report.
 

@@ -544,3 +544,123 @@ class TransitiveDependencyResolver:
             return {"error": None, "version": version, "info": versions[version]}
         except Exception as exc:
             return {"error": f"Failed to resolve npm {name}@{rng}: {type(exc).__name__}: {exc}", "version": None, "info": None}
+
+
+# ---------------------------------------------------------------------------
+# Lockfile / requirements parsing (inventory + provenance, no network).
+# A lockfile is untrusted input: `resolved` URLs are validated against the
+# registry allowlist and non-registry hosts are flagged, never fetched here.
+# ---------------------------------------------------------------------------
+
+def _lockfile_node(name: str, version, resolved, integrity, depth: int) -> Dict:
+    node: Dict[str, object] = {
+        "name": name, "version": version, "resolved": resolved,
+        "integrity": integrity, "depth": depth,
+        "registry_host_ok": None, "warnings": [],
+    }
+    if resolved:
+        try:
+            validate_registry_url(str(resolved), artifact=True)
+            node["registry_host_ok"] = True
+        except Exception as exc:
+            node["registry_host_ok"] = False
+            node["warnings"].append(
+                f"resolved URL is not an allowlisted registry artifact URL: {exc}")
+    return node
+
+
+def parse_lockfile(content) -> Dict:
+    """Parse npm package-lock.json / npm-shrinkwrap.json (lockfile v1/v2/v3).
+
+    Returns {"lockfile_version", "nodes": [{name, version, resolved,
+    integrity, depth, registry_host_ok, warnings}], "warnings": [...]}.
+    Hostile `resolved` URLs (non-registry/private hosts) are flagged in
+    node warnings and registry_host_ok=False; nothing is fetched.
+    """
+    import json as _json
+
+    data = _json.loads(content) if isinstance(content, (str, bytes)) else dict(content)
+    version = data.get("lockfileVersion", 1)
+    nodes: List[Dict] = []
+    warnings: List[str] = []
+
+    packages = data.get("packages")
+    if isinstance(packages, dict) and packages:
+        # v2/v3: keys are install paths; "" is the root project.
+        for path, info in sorted(packages.items()):
+            if not path or not isinstance(info, dict):
+                continue
+            name = info.get("name")
+            if not name:
+                # Derive from path: last node_modules/<name> segment
+                # (scoped names keep @scope/name).
+                marker = "node_modules/"
+                idx = path.rfind(marker)
+                name = path[idx + len(marker):] if idx != -1 else path
+            depth = path.count("node_modules/")
+            nodes.append(_lockfile_node(
+                name, info.get("version"), info.get("resolved"),
+                info.get("integrity"), depth))
+    else:
+        # v1: nested "dependencies" tree.
+        def walk(deps: Dict, depth: int) -> None:
+            for name, info in sorted((deps or {}).items()):
+                if not isinstance(info, dict):
+                    continue
+                nodes.append(_lockfile_node(
+                    name, info.get("version"), info.get("resolved"),
+                    info.get("integrity"), depth))
+                walk(info.get("dependencies") or {}, depth + 1)
+        walk(data.get("dependencies") or {}, 1)
+        if version not in (1, 2, 3):
+            warnings.append(f"unrecognised lockfileVersion {version!r}; parsed as v1")
+    flagged = [n for n in nodes if n["registry_host_ok"] is False]
+    if flagged:
+        warnings.append(
+            f"{len(flagged)} lockfile entr{'y' if len(flagged) == 1 else 'ies'} "
+            "resolve outside allowlisted registries")
+    return {"lockfile_version": version, "nodes": nodes, "warnings": warnings}
+
+
+def parse_requirements(content: str) -> Dict:
+    """Parse a PyPI requirements.txt (inventory only, no network).
+
+    Only exact `name==version` pins are fully resolved; ranges/extras are
+    recorded as unresolved constraints. Index-url options and direct-URL
+    requirements are flagged: untrusted requirements files must not be able
+    to redirect downloads away from the official registry.
+    """
+    nodes: List[Dict] = []
+    warnings: List[str] = []
+    for raw in (content or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-"):
+            warnings.append(f"requirements option line flagged, not honoured: {line}")
+            continue
+        line = line.split(" #", 1)[0].strip().rstrip("\\").strip()
+        if not line:
+            continue
+        if "://" in line or line.lower().startswith(("git+", "hg+", "svn+", "bzr+")):
+            warnings.append(f"direct-URL requirement flagged, not resolved: {line}")
+            nodes.append({"name": line.split("@")[0].strip() or line,
+                          "version": None, "specifier": line,
+                          "resolved": False, "warnings": ["direct URL requirement"]})
+            continue
+        try:
+            req = Requirement(line)
+        except Exception as exc:
+            warnings.append(f"unparseable requirement line {line!r}: {exc}")
+            continue
+        pins = [s.version for s in req.specifier if s.operator == "=="
+                and "*" not in s.version]
+        nodes.append({
+            "name": canonicalize_name(req.name),
+            "version": pins[0] if len(pins) == 1 and len(list(req.specifier)) == 1 else None,
+            "specifier": str(req.specifier),
+            "extras": sorted(req.extras),
+            "resolved": bool(len(pins) == 1 and len(list(req.specifier)) == 1),
+            "warnings": [] if pins else ["not an exact pin; version unresolved"],
+        })
+    return {"nodes": nodes, "warnings": warnings}
