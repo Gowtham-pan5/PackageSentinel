@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import re
 from collections import Counter
 
@@ -300,8 +301,112 @@ def _is_non_runtime(path: str) -> bool:
     return any(part in NON_RUNTIME_DIRS for part in parts)
 
 
+# --- Python AST analysis -------------------------------------------------
+# Regex masking is lexical; for parseable .py files the AST is ground truth
+# for what is code vs comment/docstring/string. AST findings reuse the
+# regex rule IDs (same family) with high confidence, and dedupe against
+# regex findings on the same rule/file/line so nothing double-counts.
+_AST_RULE_META = {rule["id"]: rule for rule in RULES}
+_SENSITIVE_PATH = _AST_RULE_META["PS-CREDENTIAL-PATH"]["pattern"]
+
+
+def _ast_finding(path: str, node: ast.AST, rule_id: str, text: str,
+                 lifecycle: bool, detail: str) -> Finding:
+    rule = _AST_RULE_META[rule_id]
+    segment = ast.get_source_segment(text, node) or ""
+    finding = _finding(path, getattr(node, "lineno", 1),
+                       segment.splitlines()[0] if segment else detail,
+                       rule, lifecycle=lifecycle)
+    finding.confidence = "high"
+    finding.description += f" Detected by Python AST analysis: {detail}."
+    return finding
+
+
+def _analyze_python_ast(path: str, text: str, lifecycle: bool) -> list[Finding] | None:
+    """AST findings for one .py file, or None if it does not parse
+    (caller falls back to the regex/masking path only)."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    # Resolve import aliases: `import subprocess as sp`,
+    # `from os import system as sh`, `from pickle import loads`.
+    module_alias: dict[str, str] = {}
+    name_alias: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                module_alias[alias.asname or alias.name.split(".")[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                name_alias[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def dotted(func: ast.AST) -> str | None:
+        parts = []
+        cur = func
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if not isinstance(cur, ast.Name):
+            return None
+        parts.append(cur.id)
+        parts.reverse()
+        if len(parts) == 1:
+            return name_alias.get(parts[0], parts[0])
+        root = module_alias.get(parts[0], parts[0])
+        return ".".join([root, *parts[1:]])
+
+    socket_vars: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            ctor = dotted(node.value.func)
+            if ctor in ("socket.socket", "socket.create_connection"):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        socket_vars.add(target.id)
+    findings: list[Finding] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = dotted(node.func)
+        if name is None:
+            continue
+        rule_id = detail = None
+        if name in ("eval", "exec", "compile", "__import__"):
+            rule_id, detail = "PS-PY-EXEC", f"call to {name}()"
+        elif name.startswith("subprocess.") or name in (
+                "os.system", "os.popen") or name.startswith(("os.exec", "os.spawn")):
+            rule_id, detail = "PS-PY-SUBPROCESS", f"call to {name}()"
+        elif name in ("pickle.loads", "pickle.load", "pickle.Unpickler",
+                      "marshal.loads", "marshal.load"):
+            rule_id, detail = "PS-PY-PICKLE", f"call to {name}()"
+        elif name == "yaml.load":
+            loader = ""
+            for kw in node.keywords:
+                if kw.arg == "Loader":
+                    loader = ast.unparse(kw.value)
+            if "SafeLoader" not in loader:
+                rule_id, detail = "PS-PY-PICKLE", "yaml.load() without SafeLoader"
+        elif name == "socket.create_connection" or (
+                name.rsplit(".", 1)[0] in socket_vars
+                and name.rsplit(".", 1)[-1] in ("connect", "connect_ex")):
+            rule_id, detail = "PS-NETWORK", f"call to {name}()"
+        elif name in ("open", "io.open", "os.open") and node.args:
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) \
+                    and _SENSITIVE_PATH.search(arg.value):
+                rule_id = "PS-CREDENTIAL-PATH"
+                detail = f"{name}() of sensitive path {arg.value!r}"
+        if rule_id:
+            findings.append(_ast_finding(path, node, rule_id, text, lifecycle, detail))
+    return findings
+
+
 def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding], dict]:
     findings: list[Finding] = []
+    ast_findings: list[Finding] = []
+    ast_parsed = 0
+    ast_failed = 0
     hooks: dict[str, str] = {}
     inspected_lines = 0
     excluded_files = 0
@@ -346,6 +451,13 @@ def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding
                 code_snippet="setup.py present", source="metadata", score=8,
             ))
         lang = _language(source.path, ecosystem)
+        if lang == "python" and source.path.lower().endswith((".py", ".pyi")):
+            parsed = _analyze_python_ast(source.path, source.text, lifecycle)
+            if parsed is None:
+                ast_failed += 1  # syntax error: regex/masking path below only
+            else:
+                ast_parsed += 1
+                ast_findings.extend(parsed)
         state: dict = {}
         for line_number, line in enumerate(source.text.splitlines(), start=1):
             inspected_lines += 1
@@ -379,6 +491,11 @@ def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding
                     continue
                 findings.append(_finding(source.path, line_number, line, rule,
                                          lifecycle=lifecycle))
+    if ast_findings:
+        ast_keys = {(f.rule_id, f.file_path, f.line_number) for f in ast_findings}
+        findings = [f for f in findings
+                    if (f.rule_id, f.file_path, f.line_number) not in ast_keys]
+        findings.extend(ast_findings)
     # Dedupe repeated identical indicators (same rule/file/snippet),
     # keeping the first line reference.
     unique: dict[tuple, Finding] = {}
@@ -394,4 +511,6 @@ def analyze_files(files: list[SourceFile], ecosystem: str) -> tuple[list[Finding
         "finding_counts": counts,
         "findings_by_rule": dict(Counter(item.rule_id for item in result)),
         "lifecycle_hooks": hooks,
+        "ast_files_parsed": ast_parsed,
+        "ast_parse_failures": ast_failed,
     }

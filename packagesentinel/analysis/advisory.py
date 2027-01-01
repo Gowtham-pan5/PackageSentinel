@@ -15,6 +15,10 @@ from dataclasses import dataclass, field
 
 import requests
 
+from packagesentinel.registry.base import RegistryError
+from packagesentinel.registry.common import MAX_REDIRECTS, OSV_ALLOWED_HOSTS, validate_url
+from urllib.parse import urljoin
+
 OSV_QUERY_URL = "https://api.osv.dev/v1/query"
 ECOSYSTEM_MAP = {"pypi": "PyPI", "npm": "npm"}
 
@@ -188,7 +192,31 @@ def check_advisory(
     last_error: str | None = None
     for attempt in range(max(1, attempts)):
         try:
-            response = http.post(OSV_QUERY_URL, json=payload, timeout=timeout)
+            # Fixed OSV endpoint, still guard-validated; redirects are
+            # followed manually with each hop re-validated against the
+            # api.osv.dev allowlist (no DNS resolve-and-pin: rebinding
+            # of the allowlisted host remains a documented TOCTOU gap).
+            url = validate_url(OSV_QUERY_URL, allowed_hosts=OSV_ALLOWED_HOSTS,
+                               allowed_suffixes=(), kind="advisory")
+            for _hop in range(MAX_REDIRECTS + 1):
+                try:
+                    response = http.post(url, json=payload, timeout=timeout,
+                                         allow_redirects=False)
+                except TypeError:  # minimal test doubles without the kwarg
+                    response = http.post(url, json=payload, timeout=timeout)
+                if getattr(response, "status_code", 200) not in (301, 302, 303, 307, 308):
+                    break
+                location = (getattr(response, "headers", {}) or {}).get("Location")
+                if not location:
+                    raise requests.RequestException("OSV redirect without Location")
+                url = validate_url(urljoin(url, location),
+                                   allowed_hosts=OSV_ALLOWED_HOSTS,
+                                   allowed_suffixes=(), kind="advisory")
+            else:
+                raise requests.RequestException("too many OSV redirects")
+            content = getattr(response, "content", b"") or b""
+            if len(content) > 5 * 1024 * 1024:
+                raise ValueError("OSV response exceeds 5 MiB cap")
             if response.status_code in (408, 425, 429, 500, 502, 503, 504) and attempt < attempts - 1:
                 time.sleep(min(4.0, 0.5 * (2 ** attempt)))
                 continue
@@ -198,7 +226,7 @@ def check_advisory(
             result = AdvisoryResult(ecosystem, package, version, checked=True,
                                     advisories=advisories)
             break
-        except (requests.RequestException, ValueError) as exc:
+        except (requests.RequestException, ValueError, RegistryError) as exc:
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt < attempts - 1:
                 time.sleep(min(4.0, 0.5 * (2 ** attempt)))

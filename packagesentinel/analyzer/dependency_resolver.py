@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 import httpx
 from packaging.markers import default_environment
@@ -34,6 +34,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from packagesentinel.analyzer.npm_semver import max_satisfying, parse_range, parse_version
+from packagesentinel.registry.common import MAX_REDIRECTS, validate_registry_url
 
 
 class ResolutionStatus(str, Enum):
@@ -124,11 +125,11 @@ class TransitiveDependencyResolver:
 
     def _client(self) -> httpx.AsyncClient:
         if self._transport is not None:
-            return httpx.AsyncClient(transport=self._transport, follow_redirects=True)
+            return httpx.AsyncClient(transport=self._transport, follow_redirects=False)
         # trust_env=False: some environments export NO_PROXY values httpx
         # cannot parse (IPv6 literals), which would break every lookup.
         proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-        kwargs: Dict[str, object] = {"follow_redirects": True, "trust_env": False}
+        kwargs: Dict[str, object] = {"follow_redirects": False, "trust_env": False}
         ca_bundle = os.environ.get("SSL_CERT_FILE")
         if ca_bundle and Path(ca_bundle).exists():
             kwargs["verify"] = ca_bundle
@@ -137,20 +138,42 @@ class TransitiveDependencyResolver:
         return httpx.AsyncClient(**kwargs)  # type: ignore[arg-type]
 
     async def _fetch_json(self, client: httpx.AsyncClient, url: str, accept: Optional[str] = None) -> Dict:
+        # Every URL -- initial and each redirect hop -- passes the same
+        # allowlist guard as artifact downloads; registry metadata is
+        # untrusted and must not steer us to internal addresses.
+        # (Allowlist + literal-IP checks only; no DNS resolve-and-pin,
+        # so rebinding of an allowlisted hostname remains a TOCTOU gap.)
+        validate_registry_url(url)
         async with self._cache_lock:
             cached = self._json_cache.get(url)
         if cached is not None:
             return cached
         headers = {"Accept": accept} if accept else {}
+        timeout = httpx.Timeout(20.0, connect=5.0)
         last_exc: Optional[Exception] = None
         for attempt in range(3):
             try:
-                async with self._sem:
-                    resp = await client.get(url, timeout=20.0, headers=headers)
+                current = url
+                for _hop in range(MAX_REDIRECTS + 1):
+                    async with self._sem:
+                        resp = await client.get(
+                            current, timeout=timeout, headers=headers,
+                            follow_redirects=False,
+                        )
+                    if resp.status_code not in (301, 302, 303, 307, 308):
+                        break
+                    location = resp.headers.get("Location")
+                    if not location:
+                        raise ValueError("registry redirect without Location header")
+                    current = validate_registry_url(urljoin(current, location))
+                else:
+                    raise ValueError(f"too many registry redirects (>{MAX_REDIRECTS})")
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
                     await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
                 resp.raise_for_status()
+                if len(resp.content) > 20 * 1024 * 1024:
+                    raise ValueError("registry JSON response exceeds 20 MiB cap")
                 data = resp.json()
                 break
             except (httpx.TimeoutException, httpx.TransportError) as exc:

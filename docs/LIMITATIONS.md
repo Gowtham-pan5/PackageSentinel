@@ -85,3 +85,17 @@ do or has **not** verified, so results are never overstated. See
   fail-closed behaviour; they are not detection-accuracy results.
 - Known-compromised package versions are never installed, imported or
   executed for evaluation — advisory/static checks only.
+
+## v0.3.1 notes
+
+- Dependency coverage is explicit in every report (`dependency_coverage`):
+  transitive dependencies are resolved and inventoried but not individually
+  scanned (`inventory_only`, `analyzed_nodes=0`), so ALLOW is effectively
+  limited to dependency-free packages until per-node scanning exists.
+- URL validation is allowlist + literal-IP based with per-redirect
+  revalidation; DNS rebinding of an allowlisted hostname (resolve-and-pin)
+  is not implemented and remains a residual risk.
+- Wheelhouse downloads delegate TLS/redirect handling to pip/npm, mitigated
+  by registry pinning, strict spec validation and hash verification.
+- Python AST detection is call-name based (no data-flow); getattr
+  indirection and aliased builtins can evade it.
