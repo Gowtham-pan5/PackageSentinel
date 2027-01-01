@@ -1,6 +1,6 @@
 # PackageSentinel
 
-**Version-aware package security analysis for npm and PyPI - research prototype v0.2.0**
+**Version-aware package security analysis for npm and PyPI - research prototype v0.3.0**
 
 PackageSentinel compares a candidate release (`N`) with its immediate predecessor (`N-1`), inspects source and metadata changes, installs both releases in isolated Linux sandboxes, compares eBPF-observed behaviour, calculates a heuristic risk score, and generates a line-level PDF evidence report.
 
@@ -29,6 +29,7 @@ PackageSentinel compares a candidate release (`N`) with its immediate predecesso
 - Calibrated Random Forest demo model (synthetic fixtures only, see `models/model_card.json`); advisory evidence only.
 - Tenant-isolated production gateway with real job execution (`packagesentinel/production_gateway.py`).
 - See `docs/IMPLEMENTATION_STATUS.md` for exactly what is implemented, what needs a worker VM, and what is still future work.
+- Architecture: `docs/ARCHITECTURE.md`; HTTP APIs: `docs/API.md`; honest research limits: `docs/LIMITATIONS.md`; security model: `docs/SECURITY_MODEL.md`.
 - Tests and an illustrative PDF report built from synthetic source text (not executed).
 
 ## Architecture
@@ -208,6 +209,25 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 python -m compileall -q packagesentinel
 ```
+
+## Development and CI
+
+```bash
+python -m pip install -e ".[dev,ml]"
+ruff check packagesentinel tests   # scoped config in pyproject.toml
+python -m pytest -q
+mypy packagesentinel               # lenient config; non-blocking in CI for now
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs ruff and the full test
+suite on Python 3.11 and 3.12 for pushes to `main` and pull requests, plus a
+non-blocking mypy pass. CI does **not** cover the Docker sandbox execution
+path, eBPF probe load/attach, Firecracker dispatch, or the Windows EXE/shims
+— those need a dedicated Linux worker / Windows machine (see
+`docs/IMPLEMENTATION_STATUS.md` and `docs/LIMITATIONS.md`). Ruff is
+deliberately scoped to syntax + pyflakes until the pre-existing style
+findings are cleaned up; widen `[tool.ruff.lint]` in `pyproject.toml` as
+that happens.
 
 The test suite exercises static detection, exact source line references, archive path traversal checks, version/runtime difference helpers, fail-closed risk policy, and PDF generation. It does not execute untrusted code on the developer host and does not prove sandbox hardening.
 

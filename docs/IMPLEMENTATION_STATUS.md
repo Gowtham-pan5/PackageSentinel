@@ -1,4 +1,4 @@
-# Implementation status - 0.2.0 (27 December 2026)
+# Implementation status - 0.3.0 (1 January 2027)
 
 ## Implemented and tested
 
@@ -39,7 +39,15 @@
       (sandbox-fallback, vm_created=false when Firecracker/KVM absent)
 - [x] FastAPI worker API, CLI, PySide6 desktop source, SQLite evidence store,
       PDF/JSON reports, demo gate
-- [x] 114 automated tests passing (27 Dec 2026)
+- [x] DySec label-only dataset import merged in (`ml/dysec_import.py`,
+      `scripts/import_dysec_labels.py`; labels carry provenance and are never
+      treated as behavioural features; no pickle/joblib loading)
+- [x] MIT LICENSE file; GitHub Actions CI (Python 3.11/3.12, ruff, pytest,
+      non-blocking mypy) in `.github/workflows/ci.yml` — CI itself runs on
+      GitHub after push; Docker/eBPF/Windows paths are not covered by CI
+- [x] Architecture, API and limitations docs (`docs/ARCHITECTURE.md`,
+      `docs/API.md`, `docs/LIMITATIONS.md`)
+- [x] 121 automated tests passing (1 Jan 2027, includes DySec import tests)
 
 ## Built but not verifiable on the development VM
 

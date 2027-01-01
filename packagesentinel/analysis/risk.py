@@ -21,11 +21,19 @@ def _finding_weight(finding: Finding) -> float:
 
 
 def score_findings(findings: list[Finding]) -> tuple[int, dict]:
-    """Return (score, per-rule breakdown) with dedupe + caps applied."""
+    """Return (score, per-rule breakdown) with dedupe + caps applied.
+
+    The breakdown explains the score: each rule entry lists its
+    contributing findings with the points each actually contributed after
+    the introduced/persistent caps (allocated proportionally when a cap
+    bites), so finding points sum to the rule contribution and rule
+    contributions sum to the pre-runtime score (capped at 100).
+    """
     seen: set[tuple] = set()
     introduced_by_rule: dict[str, float] = defaultdict(float)
     persistent_by_rule: dict[str, float] = defaultdict(float)
     counts: dict[str, dict[str, int]] = defaultdict(lambda: {"introduced": 0, "persistent": 0})
+    kept: list[Finding] = []
     for finding in findings:
         key = (
             finding.rule_id,
@@ -36,6 +44,7 @@ def score_findings(findings: list[Finding]) -> tuple[int, dict]:
         if key in seen:
             continue
         seen.add(key)
+        kept.append(finding)
         weight = _finding_weight(finding)
         if finding.introduced_in_candidate:
             introduced_by_rule[finding.rule_id] += weight
@@ -47,19 +56,42 @@ def score_findings(findings: list[Finding]) -> tuple[int, dict]:
     breakdown: dict[str, dict] = {}
     total = 0.0
     for rule_id in sorted(set(introduced_by_rule) | set(persistent_by_rule)):
-        introduced = min(INTRODUCED_RULE_CAP, introduced_by_rule.get(rule_id, 0.0))
-        persistent = min(
-            PERSISTENT_RULE_CAP,
-            PERSISTENT_WEIGHT * persistent_by_rule.get(rule_id, 0.0),
-        )
+        raw_introduced = introduced_by_rule.get(rule_id, 0.0)
+        raw_persistent = PERSISTENT_WEIGHT * persistent_by_rule.get(rule_id, 0.0)
+        introduced = min(INTRODUCED_RULE_CAP, raw_introduced)
+        persistent = min(PERSISTENT_RULE_CAP, raw_persistent)
         contribution = introduced + persistent
         total += contribution
+        # Allocate capped points back to findings proportionally so the
+        # explanation sums exactly to the contribution.
+        intro_scale = introduced / raw_introduced if raw_introduced else 0.0
+        pers_scale = persistent / raw_persistent if raw_persistent else 0.0
+        entries = []
+        for finding in kept:
+            if finding.rule_id != rule_id:
+                continue
+            weight = _finding_weight(finding)
+            if finding.introduced_in_candidate:
+                points = weight * intro_scale
+            else:
+                points = weight * PERSISTENT_WEIGHT * pers_scale
+            entries.append({
+                "rule_id": rule_id,
+                "severity": finding.severity,
+                "confidence": finding.confidence,
+                "introduced": bool(finding.introduced_in_candidate),
+                "points": round(points, 2),
+                "file_path": finding.file_path,
+                "line_number": finding.line_number,
+            })
+        entries.sort(key=lambda e: -e["points"])
         breakdown[rule_id] = {
             "introduced_count": counts[rule_id]["introduced"],
             "persistent_count": counts[rule_id]["persistent"],
             "introduced_contribution": round(introduced, 2),
             "persistent_contribution": round(persistent, 2),
             "contribution": round(contribution, 2),
+            "findings": entries,
         }
     return min(100, round(total)), breakdown
 
@@ -98,7 +130,33 @@ def calculate_risk(findings: list[Finding], runtime: dict, completeness: dict) -
     else:
         # Missing telemetry/dependency coverage must never be treated as evidence of safety.
         decision = "REVIEW"
+    # Flat, human-readable explanation: every contributing finding with
+    # its points, largest first, plus the runtime bonus. Finding points
+    # + runtime_bonus sum to the score, except when the 100 cap bites.
+    explanation = [
+        entry
+        for rule in breakdown.values()
+        for entry in rule["findings"]
+        if entry["points"] > 0
+    ]
+    explanation.sort(key=lambda e: -e["points"])
+    if runtime_bonus:
+        explanation.append({
+            "rule_id": "PS-RUNTIME-DELTA", "severity": "medium",
+            "confidence": "medium", "introduced": True,
+            "points": runtime_bonus, "file_path": None, "line_number": None,
+        })
+    if decision == "BLOCK":
+        reason = f"Score {score} >= 70: strong introduced-risk evidence under policy."
+    elif score >= 35:
+        reason = f"Score {score} >= 35: suspicious indicators require human review."
+    elif complete:
+        reason = f"Score {score} < 35 with complete evidence."
+    else:
+        reason = (f"Score {score} < 35 but evidence is incomplete "
+                  f"({', '.join(missing)}); missing evidence never yields ALLOW.")
     return {"risk_score": score, "risk_label": label, "decision": decision,
             "analysis_complete": complete, "missing_evidence": missing,
             "score_breakdown": breakdown, "runtime_bonus": runtime_bonus,
+            "score_explanation": explanation, "verdict_reason": reason,
             "score_type": "heuristic triage score; not a probability"}

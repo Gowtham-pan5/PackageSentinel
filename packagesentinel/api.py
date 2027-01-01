@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import logging
+import re
+import time
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse
@@ -17,6 +21,22 @@ app = FastAPI(
 )
 engine = AnalysisEngine()
 store = EvidenceStore(settings.data_dir / "evidence.sqlite3")
+logger = logging.getLogger("packagesentinel.api")
+_CORRELATION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+@app.middleware("http")
+async def correlation_and_logging(request: Request, call_next):
+    incoming = request.headers.get("X-Correlation-ID", "")
+    correlation_id = incoming if _CORRELATION_RE.match(incoming) else uuid4().hex
+    request.state.correlation_id = correlation_id
+    started = time.monotonic()
+    response = await call_next(request)
+    response.headers["X-Correlation-ID"] = correlation_id
+    logger.info("request correlation_id=%s method=%s path=%s status=%s duration_ms=%d",
+                correlation_id, request.method, request.url.path,
+                response.status_code, int((time.monotonic() - started) * 1000))
+    return response
 
 
 def _authorize(request: Request, authorization: str | None) -> None:
@@ -52,8 +72,14 @@ def analyze(payload: AnalyzeRequest, request: Request, authorization: str | None
     try:
         return engine.analyze(payload)
     except Exception as exc:
-        # Do not leak full stack traces or local filesystem paths to client applications.
-        raise HTTPException(status_code=502, detail=f"Analysis failed: {type(exc).__name__}: {str(exc)[:400]}") from exc
+        # Never leak exception text, stack traces or local paths to clients;
+        # log the detail server-side under the correlation ID instead.
+        correlation_id = getattr(request.state, "correlation_id", uuid4().hex)
+        logger.exception("analysis failed correlation_id=%s", correlation_id)
+        raise HTTPException(status_code=502, detail={
+            "message": "Analysis failed",
+            "correlation_id": correlation_id,
+        }) from exc
 
 
 @app.get("/api/v1/reports")
