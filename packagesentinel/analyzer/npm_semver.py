@@ -45,10 +45,11 @@ class SemVer:
             # Numeric identifiers compare numerically and rank below
             # alphanumeric ones; a shorter list ranks below a longer one
             # when all preceding identifiers are equal (tuple compare).
-            pre = (0,) + tuple(
-                (0, int(part), "") if str(part).isdigit() else (1, 0, str(part))
+            pre_items: list[tuple[int, int, str]] = [
+                (0, int(str(part)), "") if str(part).isdigit() else (1, 0, str(part))
                 for part in self.prerelease
-            )
+            ]
+            pre = (0, *pre_items)
         return (self.major, self.minor, self.patch, pre)
 
     def __lt__(self, other: "SemVer") -> bool:

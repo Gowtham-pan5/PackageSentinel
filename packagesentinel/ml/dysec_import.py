@@ -164,13 +164,14 @@ def attach_labels_to_feature_rows(
     for row in feature_rows:
         package = normalize_package_name(_first(row, ("package", "package_name", "name")))
         version = str(_first(row, ("version", "release", "package_version"), "")).strip()
-        label = by_key.get((package, version))
-        if label is None and not version:
+        matched: DySecLabel | None = by_key.get((package, version))
+        if matched is None and not version:
             candidates = by_package.get(package, [])
             if len(candidates) == 1:
-                label = candidates[0]
-        if label is None:
+                matched = candidates[0]
+        if matched is None:
             continue
+        label = matched
         result = dict(row)
         result["package"] = package
         result["label"] = label.label

@@ -66,10 +66,46 @@ class Dataset:
             "packages": len({r.package for r in self.rows}),
         }
 
+    def quality_report(self) -> Dict[str, Any]:
+        """Detailed data-quality audit: normalized duplicates, conflicting
+        labels on the same package/version, and explicit per-feature missingness."""
+        by_key: Dict[Tuple[str, str], List[int]] = {}
+        for r in self.rows:
+            norm = normalize_package_name(r.package)
+            by_key.setdefault((norm, r.version), []).append(r.label)
+        duplicates = {
+            f"{k[0]}@{k[1] or 'unversioned'}": len(v)
+            for k, v in by_key.items() if len(v) > 1
+        }
+        conflicts = sorted(
+            f"{k[0]}@{k[1] or 'unversioned'}"
+            for k, v in by_key.items() if len(set(v)) > 1
+        )
+        missing_counts: Dict[str, int] = {}
+        for col in FEATURE_COLUMNS:
+            missing_counts[col] = sum(1 for r in self.rows if r.features.get(col) is None)
+        return {
+            **self.report(),
+            "unique_package_versions": len(by_key),
+            "duplicate_count": sum(c - 1 for c in duplicates.values()),
+            "duplicate_keys": sorted(duplicates.keys()),
+            "conflicting_label_count": len(conflicts),
+            "conflicting_label_keys": conflicts,
+            "missing_feature_counts": missing_counts,
+        }
+
+
+def normalize_package_name(name: str) -> str:
+    """Normalize package names (PEP 503-style lowercase + separator folding)
+    for duplicate and label-conflict detection."""
+    import re
+    return re.sub(r"[-_.]+", "-", name.strip().lower()).strip("-")
+
 
 def _coerce_row(raw: Mapping[str, Any], default_source: str) -> FeatureRow:
     features: Dict[str, Optional[float]] = {}
-    nested = raw.get("features") if isinstance(raw.get("features"), Mapping) else {}
+    raw_features = raw.get("features")
+    nested: Mapping[str, Any] = raw_features if isinstance(raw_features, Mapping) else {}
     for col in FEATURE_COLUMNS:
         value = nested.get(col, raw.get(col))
         if value is None or value == "":
@@ -115,6 +151,7 @@ def _fixture_rows(n: int, label: int, seed: int, start: date) -> List[FeatureRow
     rows: List[FeatureRow] = []
     kind = "malicious" if label else "benign"
     for i in range(n):
+        feats: Dict[str, Optional[float]]
         if label:
             feats = {
                 "setup_py_exec_calls": float(rng.poisson(3)),
@@ -200,7 +237,7 @@ def split_package_disjoint_time_aware(
         raise ValueError("test_fraction must be between 0 and 1")
     by_package: Dict[str, List[FeatureRow]] = {}
     for row in rows:
-        by_package.setdefault(row.package, []).append(row)
+        by_package.setdefault(normalize_package_name(row.package), []).append(row)
     packages = sorted(by_package, key=lambda p: (min(_row_date(r) for r in by_package[p]), p))
     if len(packages) < 2:
         raise ValueError("Need at least two distinct packages to split")

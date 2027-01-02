@@ -325,10 +325,11 @@ def _run_job(job_id: str) -> None:
     if job is None:
         return
     try:
+        from typing import Literal, cast
         from packagesentinel.models import AnalyzeRequest
 
         request = AnalyzeRequest(
-            ecosystem=job.ecosystem,
+            ecosystem=cast(Literal['pypi', 'npm'], job.ecosystem),
             package=job.package,
             version=job.version,
             run_sandbox=job.run_sandbox,

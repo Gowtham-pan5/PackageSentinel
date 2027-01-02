@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -62,6 +63,12 @@ class SandboxExecutionResult:
     install_target: str = ""
     target_cleaned: bool = False
     ecosystem: str = "pypi"
+    exit_code: Optional[int] = None
+    duration_seconds: float = 0.0
+    filesystem_activity: dict = field(default_factory=dict)
+    observed_telemetry: List[str] = field(default_factory=list)
+    unavailable_telemetry: List[str] = field(default_factory=list)
+    evidence_completeness: dict = field(default_factory=dict)
 
 
 BUILD_ERROR_SIGNATURES = (
@@ -139,7 +146,15 @@ class OfflineSandboxRunner:
                 "--foreground-scripts", "--ignore-scripts=false",
                 artifact, *extra,
             ]
-        python = "/opt/venv/bin/python" if in_bwrap else str(venv_python)
+        venv_is_usr = False
+        try:
+            vp = Path(venv_python).expanduser()
+            if not vp.is_absolute():
+                vp = Path.cwd() / vp
+            venv_is_usr = vp.parent.parent.resolve() == Path("/usr").resolve()
+        except OSError:
+            venv_is_usr = False
+        python = ("/usr/bin/python3" if venv_is_usr else "/opt/venv/bin/python") if in_bwrap else str(venv_python)
         target = "/work/target" if in_bwrap else str(job_dir / "target")
         wheelhouse = "/wheelhouse" if in_bwrap else str(self.wheelhouse_dir)
         artifact = f"/input/{artifact_name}" if in_bwrap else str(job_dir / "input" / artifact_name)
@@ -190,14 +205,17 @@ class OfflineSandboxRunner:
         cmd += [
             "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/sbin", "/sbin",
+            "--proc", "/proc",
             "--dev", "/dev",
             "--tmpfs", "/tmp",
             "--bind", str(job_dir), "/work",
             "--dir", "/input",
             "--ro-bind", str(artifact_path), f"/input/{artifact_path.name}",
             "--dir", "/opt",
-            "--ro-bind", str(venv_dir), "/opt/venv",
         ]
+        # Avoid re-binding /usr over /opt/venv when given a system interpreter.
+        if venv_dir.resolve() != Path("/usr").resolve():
+            cmd += ["--ro-bind", str(venv_dir), "/opt/venv"]
         if self.wheelhouse_dir.exists():
             cmd += ["--ro-bind", str(self.wheelhouse_dir), "/wheelhouse"]
         else:
@@ -330,14 +348,43 @@ class OfflineSandboxRunner:
                 result.stderr = "no isolation mechanism available (need bubblewrap or systemd-run+unshare); install not run"
                 return result
 
+            before_fs = _snapshot_dir(job_dir)
             for isolation_level, cmd in attempts:
+                t0 = time.monotonic()
                 outcome = self._run_once(cmd)
+                elapsed = round(time.monotonic() - t0, 3)
                 if outcome is None:
                     continue  # wrapper itself failed; try weaker isolation
                 proc_stdout, proc_stderr, return_code, timed_out = outcome
+                after_fs = _snapshot_dir(job_dir)
+                fs_diff = _diff_snapshots(before_fs, after_fs)
                 result.isolation_level = isolation_level
                 result.stdout = proc_stdout
                 result.stderr = proc_stderr
+                result.exit_code = return_code
+                result.duration_seconds = elapsed
+                result.filesystem_activity = fs_diff
+                result.observed_telemetry = [
+                    "exit_code",
+                    "stdout_stderr",
+                    "duration_seconds",
+                    "work_filesystem_diff",
+                ]
+                result.unavailable_telemetry = [
+                    "ebpf_syscalls",
+                    "process_exec_trace",
+                    "outbound_connect_trace",
+                ]
+                result.evidence_completeness = {
+                    "isolation_applied": isolation_level,
+                    "network_isolated": isolation_level in ("bubblewrap+systemd", "bubblewrap", "systemd+netns"),
+                    "filesystem_isolated": isolation_level in ("bubblewrap+systemd", "bubblewrap"),
+                    "filesystem_diff_observed": True,
+                    "ebpf_telemetry_observed": False,
+                    "process_trace_observed": False,
+                    "network_attempt_trace_observed": False,
+                    "missing_telemetry_is_not_safety": True,
+                }
                 if timed_out:
                     result.failure_reason = FailureReason.SANDBOX_TIMEOUT
                     return result
@@ -390,6 +437,8 @@ class OfflineSandboxRunner:
             stderr.startswith("bwrap:")
             or "Failed to start transient scope" in stderr
             or "Failed to create control group" in stderr
+            or "System has not been booted with systemd" in stderr
+            or "Failed to connect to bus" in stderr
         ):
             return None
         return proc.stdout or "", stderr, proc.returncode, False
@@ -412,3 +461,76 @@ def finalize_verdict(
     if calibrated_malware_prob >= (threshold * 0.6):
         return ScanVerdict.SUSPICIOUS
     return ScanVerdict.CLEAN
+
+
+def _snapshot_dir(root: Path, max_entries: int = 2000) -> dict[str, int]:
+    """Snapshot relative file paths and sizes under root (bounded)."""
+    snap: dict[str, int] = {}
+    if not root.exists():
+        return snap
+    count = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for fname in filenames:
+            if count >= max_entries:
+                return snap
+            full = Path(dirpath) / fname
+            try:
+                rel = str(full.relative_to(root))
+                snap[rel] = full.stat().st_size
+                count += 1
+            except OSError:
+                continue
+    return snap
+
+
+def _diff_snapshots(before: dict[str, int], after: dict[str, int], max_list: int = 200) -> dict:
+    created = sorted(k for k in after if k not in before)
+    deleted = sorted(k for k in before if k not in after)
+    modified = sorted(k for k in after if k in before and after[k] != before[k])
+    total_bytes = sum(after[k] for k in created) + sum(
+        max(0, after[k] - before[k]) for k in modified
+    )
+    return {
+        "created_files": created[:max_list],
+        "modified_files": modified[:max_list],
+        "deleted_files": deleted[:max_list],
+        "created_count": len(created),
+        "modified_count": len(modified),
+        "deleted_count": len(deleted),
+        "total_bytes_written": total_bytes,
+        "truncated": (len(created) > max_list or len(modified) > max_list or len(deleted) > max_list),
+    }
+
+
+def probe_sandbox_capabilities() -> dict:
+    """Report which Linux isolation and telemetry backends are actually usable
+    on the current host. Never assumes a binary on PATH works without a probe."""
+    bwrap_path = shutil.which("bwrap")
+    bwrap_usable = False
+    bwrap_error = ""
+    if bwrap_path:
+        try:
+            proc = subprocess.run(
+                [bwrap_path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                 "--tmpfs", "/tmp", "--unshare-net", "--", "/bin/true"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            bwrap_usable = proc.returncode == 0
+            if not bwrap_usable:
+                bwrap_error = (proc.stderr or "").strip()[:300]
+        except (OSError, subprocess.SubprocessError) as exc:
+            bwrap_error = f"{type(exc).__name__}: {exc}"
+    return {
+        "platform": os.name,
+        "bwrap_installed": bool(bwrap_path),
+        "bwrap_usable": bwrap_usable,
+        "bwrap_error": bwrap_error,
+        "systemd_run_installed": bool(shutil.which("systemd-run")),
+        "unshare_installed": bool(shutil.which("unshare")),
+        "docker_installed": bool(shutil.which("docker")),
+        "podman_installed": bool(shutil.which("podman")),
+        "bpftrace_installed": bool(shutil.which("bpftrace")),
+        "strace_installed": bool(shutil.which("strace")),
+        "is_root": hasattr(os, "geteuid") and os.geteuid() == 0,
+        "recommended_backend": "bubblewrap" if bwrap_usable else ("docker" if shutil.which("docker") else "unavailable"),
+    }

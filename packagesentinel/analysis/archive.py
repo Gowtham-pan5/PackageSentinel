@@ -113,13 +113,13 @@ def read_archive_text_with_stats(path: str) -> tuple[list[SourceFile], list[str]
                                     lambda info=info: archive.read(info)):
                         break
         else:
-            with tarfile.open(path, mode="r:*") as archive:
-                for info in archive:
+            with tarfile.open(path, mode="r:*") as tar_archive:
+                for info in tar_archive:
                     if not info.isfile():
                         continue
 
                     def _read(info=info):
-                        stream = archive.extractfile(info)
+                        stream = tar_archive.extractfile(info)
                         if stream is None:
                             return None
                         raw = stream.read(MAX_SINGLE_FILE + 1)

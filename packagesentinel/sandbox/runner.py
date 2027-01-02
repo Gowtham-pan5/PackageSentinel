@@ -40,8 +40,8 @@ class BPFTraceSession:
         self.process: subprocess.Popen | None = None
         self.status = "disabled"
         self.stderr = ""
-        self._stdout_lines = deque(maxlen=12000)
-        self._stderr_lines = deque(maxlen=200)
+        self._stdout_lines: deque[str] = deque(maxlen=12000)
+        self._stderr_lines: deque[str] = deque(maxlen=200)
         self._stdout_total = 0
         self._stderr_total = 0
         self._reader_threads: list[threading.Thread] = []
@@ -133,10 +133,12 @@ def _run_bounded(command: list[str], timeout: int, max_capture: int = 12_000) ->
             process.kill()
             break
         for key, _ in selector.select(timeout=min(0.2, remaining)):
-            chunk = os.read(key.fileobj.fileno(), 8192)
+            stream = key.fileobj
+            assert not isinstance(stream, int)
+            chunk = os.read(stream.fileno(), 8192)
             if not chunk:
-                selector.unregister(key.fileobj)
-                key.fileobj.close()
+                selector.unregister(stream)
+                stream.close()  # type: ignore[attr-defined]
                 continue
             buffer = tails[key.data]
             buffer.extend(chunk)

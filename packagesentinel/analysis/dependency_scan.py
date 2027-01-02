@@ -57,9 +57,10 @@ def _ancestry(ecosystem: str, node: dict, by_key: dict[str, dict]) -> list[str]:
         parent_key = sorted(parents)[0]
         chain.append(parent_key)
         seen.add(parent_key)
-        current = by_key.get(parent_key)
-        if current is None:
+        next_node = by_key.get(parent_key)
+        if next_node is None:
             break
+        current = next_node
     return list(reversed(chain))
 
 

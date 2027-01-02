@@ -7,7 +7,7 @@ from packagesentinel.models import Finding
 try:
     from packaging.utils import canonicalize_name
 except Exception:  # pragma: no cover - packaging is a hard dependency
-    def canonicalize_name(name: str) -> str:  # type: ignore[no-redef]
+    def canonicalize_name(name: str, *, validate: bool = False) -> str:  # type: ignore[misc]
         return re.sub(r"[-_.]+", "-", name).lower()
 
 
@@ -75,9 +75,11 @@ def detect_combinations(introduced: list[Finding]) -> list[Finding]:
     """Return combination findings for introduced component pairs."""
     combos: list[Finding] = []
     for spec in _COMBOS:
-        left = next((f for f in introduced if f.rule_id in spec["left"]), None)
+        left_rules: tuple[str, ...] = spec["left"]  # type: ignore[assignment]
+        right_rules: tuple[str, ...] = spec["right"]  # type: ignore[assignment]
+        left = next((f for f in introduced if f.rule_id in left_rules), None)
         right = next((f for f in introduced
-                      if f.rule_id in spec["right"] and f is not left), None)
+                      if f.rule_id in right_rules and f is not left), None)
         if left is not None and right is not None:
             combos.append(_combo_finding(spec, left, right))
     return combos

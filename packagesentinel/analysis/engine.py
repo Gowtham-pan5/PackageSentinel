@@ -20,6 +20,11 @@ from packagesentinel.registry_collector import RegistryCollector
 from packagesentinel.version_pairer import pair_releases
 from packagesentinel.reporting.pdf_report import create_pdf_report
 from packagesentinel.sandbox.runner import SandboxRunner, runtime_delta
+from packagesentinel.sandbox.offline_runner import (
+    FailureReason,
+    OfflineSandboxRunner,
+    probe_sandbox_capabilities,
+)
 from packagesentinel.analysis.advisory import AdvisoryResult, check_advisory
 from packagesentinel.analysis.archive import read_archive_text_with_stats
 from packagesentinel.analysis.static_analyzer import analyze_files
@@ -30,6 +35,7 @@ from packagesentinel.storage.db import EvidenceStore
 
 
 def _runtime_findings(runtime: dict) -> list[Finding]:
+    from typing import Literal, cast
     findings: list[Finding] = []
     for item in runtime.get("new_events", []):
         event_type = item.get("event_type", "UNKNOWN")
@@ -60,7 +66,7 @@ def _runtime_findings(runtime: dict) -> list[Finding]:
         else:
             continue
         findings.append(Finding(
-            rule_id=f"PS-EBPF-{event_type}", title=title, severity=severity, confidence="medium",
+            rule_id=f"PS-EBPF-{event_type}", title=title, severity=cast(Literal["critical", "high", "medium", "low", "info"], severity), confidence="medium",
             description=description, potential_impact=impact,
             file_path=f"runtime:{process}", line_number=None,
             code_snippet=f"eBPF event={event_type}; process={process}; target={target}; count={count}",
@@ -307,6 +313,54 @@ class AnalysisEngine:
         }
         return self._finalize_report(report)
 
+    def _run_sandbox_with_fallback(self, ecosystem: str, artifact_path: Path, artifact_root: Path) -> dict:
+        """Run the primary Docker sandbox; if unavailable on POSIX, fall back to
+        bubblewrap via OfflineSandboxRunner when usable. Missing eBPF telemetry
+        stays explicitly marked incomplete (never treated as evidence of safety)."""
+        primary = self.sandbox.run_install(ecosystem, artifact_path)
+        if primary.get("status") != "not_run" or os.name != "posix":
+            return primary
+        caps = probe_sandbox_capabilities()
+        if not caps.get("bwrap_usable"):
+            return {**primary, "sandbox_capabilities": caps}
+        import sys as _sys
+        wheelhouse_dir = artifact_root / "wheelhouse"
+        wheelhouse_dir.mkdir(parents=True, exist_ok=True)
+        job_id = uuid4().hex[:10]
+        res = OfflineSandboxRunner(wheelhouse_dir=wheelhouse_dir, timeout_sec=60).run_isolated_install(
+            package_wheel_or_sdist=artifact_path,
+            job_id=job_id,
+            cgroup_name=f"engine-{job_id}",
+            venv_python=Path(_sys.executable),
+            ecosystem=ecosystem,
+        )
+        if res.failure_reason == FailureReason.SANDBOX_TIMEOUT:
+            status = "timeout"
+        elif res.install_succeeded:
+            status = "completed"
+        else:
+            status = "failed_or_incomplete"
+        return {
+            "status": status,
+            "backend": res.isolation_level or "bubblewrap",
+            "isolation_level": res.isolation_level,
+            "exit_code": res.exit_code,
+            "duration_seconds": res.duration_seconds,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "ebpf_status": "unavailable_in_bwrap_fallback",
+            "events": [],
+            "event_counts": {},
+            "filesystem_activity": res.filesystem_activity,
+            "observed_telemetry": res.observed_telemetry,
+            "unavailable_telemetry": res.unavailable_telemetry,
+            "evidence_completeness": res.evidence_completeness,
+            "network_mode": "none",
+            "failure_reason": res.failure_reason.value,
+            "fallback_from": primary.get("reason", "docker_unavailable"),
+            "sandbox_capabilities": caps,
+        }
+
     def _analyze_with_artifact_dir(self, request: AnalyzeRequest, artifact_root: Path) -> dict:
         pair = pair_releases(RegistryCollector().resolve(request.ecosystem, request.package, request.version))
         candidate_advisory = check_advisory(
@@ -343,8 +397,9 @@ class AnalysisEngine:
         if sandbox_requested:
             with self._sandbox_lock:
                 if prev and prev.local_path:
-                    previous_runtime = self.sandbox.run_install(request.ecosystem, prev.local_path)
-                candidate_runtime = self.sandbox.run_install(request.ecosystem, cand.local_path)
+                    previous_runtime = self._run_sandbox_with_fallback(request.ecosystem, prev.local_path, artifact_root)
+                if cand.local_path:
+                    candidate_runtime = self._run_sandbox_with_fallback(request.ecosystem, cand.local_path, artifact_root)
         else:
             previous_runtime = {"status": "not_run", "ebpf_status": "not_run", "events": []}
             candidate_runtime = {"status": "not_run", "ebpf_status": "not_run", "events": []}
