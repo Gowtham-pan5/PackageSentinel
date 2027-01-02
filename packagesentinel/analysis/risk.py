@@ -84,7 +84,7 @@ def score_findings(findings: list[Finding]) -> tuple[int, dict]:
                 "file_path": finding.file_path,
                 "line_number": finding.line_number,
             })
-        entries.sort(key=lambda e: -e["points"])
+        entries.sort(key=lambda e: -float(e["points"]))  # type: ignore[arg-type]
         breakdown[rule_id] = {
             "introduced_count": counts[rule_id]["introduced"],
             "persistent_count": counts[rule_id]["persistent"],

@@ -8,7 +8,7 @@ import requests
 
 class PackageSentinelClient:
     def __init__(self, base_url: str | None = None, token: str | None = None, timeout: int = 720):
-        self.base_url = (base_url or os.getenv("PACKAGESENTINEL_API_URL", "http://127.0.0.1:8765")).rstrip("/")
+        self.base_url = (base_url or os.getenv("PACKAGESENTINEL_API_URL") or "http://127.0.0.1:8765").rstrip("/")
         self.token = token if token is not None else os.getenv("PACKAGESENTINEL_API_TOKEN", "")
         self.timeout = timeout
 
@@ -38,7 +38,7 @@ class PackageSentinelClient:
         return destination
 
     def list_reports(self, query: str | None = None, limit: int = 200) -> list[dict]:
-        params = {"limit": limit}
+        params: dict[str, int | str] = {"limit": limit}
         if query:
             params["q"] = query
         response = requests.get(f"{self.base_url}/api/v1/reports", params=params, headers=self.headers, timeout=20)

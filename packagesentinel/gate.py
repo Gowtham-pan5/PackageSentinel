@@ -5,7 +5,8 @@ Shims for pip/pip3/uv/poetry/npm/pnpm/yarn (linux/shims/) invoke
 parsed, every named package is analysed BEFORE the real package manager
 runs (so lifecycle/build hooks cannot execute on the host pre-decision),
 and the real tool is executed only on an all-ALLOW verdict (or explicit
-PACKAGESENTINEL_ALLOW_REVIEW=1 for REVIEW). Everything else fails closed.
+PACKAGESENTINEL_ALLOW_REVIEW=1 for REVIEW/INCOMPLETE). Everything else
+fails closed.
 
 This is opt-in, PATH-based interception only. It is NOT desktop-wide
 monitoring: invoking a tool by absolute path, ``python -m pip``, sudo,
@@ -16,29 +17,63 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Mapping, cast, Literal
 
 TOOLS = ("pip", "pip3", "uv", "poetry", "npm", "pnpm", "yarn")
 PY_TOOLS = {"pip", "pip3", "uv", "poetry"}
 INSTALL_VERBS = {
-    "pip": {"install"}, "pip3": {"install"},
+    "pip": {"install"},
+    "pip3": {"install"},
     "uv": {"add"},  # plus "uv pip install" handled specially
     "poetry": {"add"},
     "npm": {"install", "i", "add"},
     "pnpm": {"add", "install", "i"},
     "yarn": {"add"},
 }
-# Flags that take a separate value argument (skipped during package scan).
+# Bulk/manifest/exec commands that execute hooks for multiple or arbitrary
+# packages and cannot be gated package-by-package: always fail closed.
+BULK_VERBS = {
+    ("npm", "ci"), ("npm", "clean-install"), ("npm", "ic"),
+    ("npm", "install-test"), ("npm", "it"), ("npm", "cit"),
+    ("npm", "clean-install-test"), ("npm", "exec"), ("npm", "x"),
+    ("npm", "update"), ("npm", "up"), ("npm", "upgrade"),
+    ("pnpm", "fetch"), ("pnpm", "dlx"), ("pnpm", "exec"),
+    ("pnpm", "update"), ("pnpm", "up"), ("pnpm", "upgrade"),
+    ("yarn", "install"), ("yarn", "dlx"), ("yarn", "up"),
+    ("yarn", "upgrade"), ("yarn", "global"),
+    ("poetry", "install"), ("poetry", "update"),
+    ("uv", "sync"),
+    ("pip", "download"), ("pip", "wheel"),
+    ("pip3", "download"), ("pip3", "wheel"),
+}
+# Flags that take a separate value argument (skipped during subcommand & package scan).
 VALUE_FLAGS = {
     "-i", "--index-url", "--extra-index-url", "-f", "--find-links",
     "-t", "--target", "--prefix", "--root", "-c", "--constraint",
-    "--registry", "--cache", "--python", "-p", "--platform",
+    "--registry", "--cache", "--cache-dir", "--python", "-p", "--platform",
     "--python-version", "--implementation", "--abi", "--group",
     "--save-prefix", "--tag", "--workspace", "-w", "--filter",
+    "--dir", "--cwd", "--directory", "--project", "--python-path",
+    "--no-binary", "--only-binary", "--config-settings", "-C",
+    "--install-option", "--global-option", "--src", "--report",
+    "--log", "--proxy", "--cert", "--client-cert", "--trusted-host",
+    "--timeout", "--retries", "--color", "--loglevel", "--userconfig",
+    "--globalconfig", "--script-shell", "--progress", "--exists-action",
+    "--root-user-action", "--break-system-packages",
+}
+# Flags that must never be skipped silently as value flags because their
+# value itself is a security-relevant flag or unsupported source.
+GLOBAL_VALUE_FLAGS = {
+    "--dir", "--cwd", "--directory", "--project", "--prefix",
+    "--python", "-p", "--python-path", "--cache", "--cache-dir",
+    "--log", "--proxy", "--cert", "--client-cert", "--trusted-host",
+    "--timeout", "--retries", "--color", "--loglevel", "--userconfig",
+    "--globalconfig", "--filter", "--workspace", "-w", "--root",
+    "--exists-action", "--root-user-action",
 }
 UNSUPPORTED_FLAGS = {
     "-r": "requirements file installs are not gated package-by-package",
@@ -73,8 +108,12 @@ def _unsupported(ecosystem: str, reason: str, argv: list[str]) -> ParsedInstall:
 
 
 def _parse_py_spec(spec: str) -> tuple[str, str | None] | None:
+    # Strip PEP 508 environment marker suffix (e.g. "; python_version >= '3.8'")
+    core = spec.split(";", 1)[0].strip()
+    if not core:
+        return None
     m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]|[A-Za-z0-9])"
-                 r"(\[[A-Za-z0-9,._-]+\])?\s*(==|>=|<=|~=|!=|>|<)?\s*([A-Za-z0-9.!+*_-]+)?$", spec)
+                 r"(\[[A-Za-z0-9,._-]+\])?\s*(==|>=|<=|~=|!=|>|<)?\s*([A-Za-z0-9.!+*_-]+)?$", core)
     if not m:
         return None
     name, _extras, op, ver = m.group(1), m.group(2), m.group(3), m.group(4)
@@ -96,42 +135,79 @@ def _parse_npm_spec(spec: str) -> tuple[str, str | None] | None:
     return (name, ver)
 
 
+def _strip_leading_global_flags(ecosystem: str, args: list[str]) -> tuple[list[str], ParsedInstall | None]:
+    """Advance past leading global flags before the subcommand so forms like
+    ``pip --no-cache-dir install pkg`` or ``npm --prefix /tmp install pkg``
+    cannot bypass analysis. Returns ``(remaining, None)`` or an immediate
+    unsupported result when an unsupported flag appears globally."""
+    i = 0
+    while i < len(args) and args[i].startswith("-") and args[i] != "--":
+        tok = args[i]
+        flag = tok.split("=", 1)[0]
+        if flag in UNSUPPORTED_FLAGS:
+            return [], _unsupported(ecosystem, UNSUPPORTED_FLAGS[flag], args)
+        if flag in GLOBAL_VALUE_FLAGS and "=" not in tok:
+            i += 2
+        else:
+            i += 1
+    if i < len(args) and args[i] == "--":
+        i += 1
+    return args[i:], None
+
+
 def parse_install_command(tool: str, argv: list[str]) -> ParsedInstall:
     argv = list(argv)
     ecosystem = "pypi" if tool in PY_TOOLS else "npm"
     if tool not in TOOLS:
         return ParsedInstall(supported=False, reason=f"unknown tool {tool}",
                              passthrough_args=argv)
-    args = argv
-    # Bulk/manifest installs execute hooks for many packages at once and
-    # cannot be gated package-by-package: fail closed, never passthrough.
-    bulk = {("npm", "ci"), ("yarn", "install"), ("poetry", "install"),
-            ("uv", "sync"), ("pip", "download"), ("pip3", "download"),
-            ("pnpm", "fetch"), ("npm", "exec"), ("pnpm", "dlx"), ("yarn", "dlx")}
-    if args and (tool, args[0]) in bulk:
+    # Bare `yarn` with no arguments runs `yarn install`.
+    if tool == "yarn" and not argv:
+        return _unsupported(ecosystem, "bare yarn invokes yarn install (bulk install) and is not gated", argv)
+
+    args, global_err = _strip_leading_global_flags(ecosystem, argv)
+    if global_err is not None:
+        return global_err
+
+    # Handle `uv [global-flags] pip [flags] install/download/wheel ...`
+    if tool == "uv" and args and args[0] == "pip":
+        pip_rest, pip_err = _strip_leading_global_flags(ecosystem, args[1:])
+        if pip_err is not None:
+            return pip_err
+        if pip_rest and pip_rest[0] in ("download", "wheel", "sync"):
+            return _unsupported(ecosystem, f"uv pip {pip_rest[0]} is a bulk/artifact command and is not gated", argv)
+        if pip_rest and pip_rest[0] == "install":
+            rest = pip_rest[1:]
+        else:
+            return ParsedInstall(ecosystem=ecosystem, passthrough_args=argv)
+    elif args and (tool, args[0]) in BULK_VERBS:
         return _unsupported(ecosystem,
-                            f"{tool} {args[0]} is a bulk/manifest install and is not gated",
+                            f"{tool} {args[0]} is a bulk/manifest/exec command and is not gated",
                             argv)
-    if tool == "uv" and args[:2] == ["pip", "install"]:
-        rest = args[2:]
     elif args and args[0] in INSTALL_VERBS[tool]:
         rest = args[1:]
     else:
         return ParsedInstall(ecosystem=ecosystem, passthrough_args=argv)
 
     packages: list[tuple[str, str | None]] = []
+    after_double_dash = False
     i = 0
     while i < len(rest):
         tok = rest[i]
-        flag = tok.split("=", 1)[0]
-        if flag in UNSUPPORTED_FLAGS:
-            return _unsupported(ecosystem, UNSUPPORTED_FLAGS[flag], argv)
-        if tok.startswith("-"):
-            if flag in VALUE_FLAGS and "=" not in tok:
-                i += 2
-            else:
-                i += 1
+        if not after_double_dash and tok == "--":
+            after_double_dash = True
+            i += 1
             continue
+        if not after_double_dash:
+            flag = tok.split("=", 1)[0]
+            if flag in UNSUPPORTED_FLAGS:
+                return _unsupported(ecosystem, UNSUPPORTED_FLAGS[flag], argv)
+            if tok.startswith("-"):
+                if flag in VALUE_FLAGS and "=" not in tok:
+                    i += 2
+                else:
+                    i += 1
+                continue
         if "://" in tok or tok.startswith(("git+", "hg+", "svn+", ".", "/", "~")) \
                 or tok.endswith((".whl", ".tar.gz", ".tgz", ".zip")):
             return _unsupported(ecosystem, f"local/URL/VCS install not supported: {tok}", argv)
@@ -148,36 +224,43 @@ def parse_install_command(tool: str, argv: list[str]) -> ParsedInstall:
                          passthrough_args=argv, is_install=True)
 
 
-def shim_dir() -> Path:
-    return Path(os.environ.get(
+def shim_dir(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    return Path(source.get(
         "PACKAGESENTINEL_SHIM_DIR",
         str(Path.home() / ".local/share/packagesentinel/shims")))
 
 
-def resolve_real_tool(tool: str, env: dict | None = None) -> str | None:
-    env = os.environ if env is None else env
-    override = env.get(f"PACKAGESENTINEL_REAL_{tool.upper()}")
+def resolve_real_tool(tool: str, env: Mapping[str, str] | None = None) -> str | None:
+    """Locate the real package-manager binary on PATH, strictly excluding
+    the PackageSentinel shim directory to prevent recursion or self-exec."""
+    source = os.environ if env is None else env
+    override = source.get(f"PACKAGESENTINEL_REAL_{tool.upper()}")
     if override:
         return override
-    sd = str(shim_dir())
-    for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or os.path.abspath(entry) == os.path.abspath(sd):
+    sd = os.path.abspath(str(shim_dir(source)))
+    for entry in source.get("PATH", "").split(os.pathsep):
+        if not entry or os.path.abspath(entry) == sd:
             continue
         cand = Path(entry) / tool
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
-    return shutil.which(tool)
+    return None
 
 
 def protection_status() -> dict:
     sd = shim_dir()
     installed = [t for t in TOOLS if (sd / t).is_file()]
-    on_path = str(sd) in os.environ.get("PATH", "").split(os.pathsep)
+    path_entries = [os.path.abspath(e) for e in os.environ.get("PATH", "").split(os.pathsep) if e]
+    sd_abs = os.path.abspath(str(sd))
+    on_path = sd_abs in path_entries
+    is_first = bool(path_entries) and path_entries[0] == sd_abs
     return {
         "shims_installed": bool(installed),
         "shim_dir": str(sd),
         "tools_covered": installed,
         "shim_dir_on_path": on_path,
+        "shim_dir_first_on_path": is_first,
         "active": bool(installed) and on_path,
         "bypasses": [
             "invoking the real tool by absolute path",
@@ -194,7 +277,8 @@ def _default_analyzer(ecosystem: str, name: str, version: str | None) -> dict:
     from packagesentinel.analysis.engine import AnalysisEngine
     from packagesentinel.models import AnalyzeRequest
     engine = AnalysisEngine()
-    return engine.analyze(AnalyzeRequest(ecosystem=ecosystem, package=name,
+    eco = cast(Literal["pypi", "npm"], ecosystem)
+    return engine.analyze(AnalyzeRequest(ecosystem=eco, package=name,
                                          version=version, run_sandbox=True))
 
 
@@ -236,6 +320,10 @@ def run_gate(tool: str, argv: list[str], analyzer=None, executor=None,
     if "BLOCK" in decisions:
         print("PackageSentinel gate: BLOCK - install prevented", file=sys.stderr)
         return EXIT_BLOCK
+    if any(d not in ("ALLOW", "REVIEW", "INCOMPLETE") for d in decisions):
+        print("PackageSentinel gate: unrecognized verdict - install prevented (fail closed)",
+              file=sys.stderr)
+        return EXIT_ERROR
     if any(d in ("REVIEW", "INCOMPLETE") for d in decisions):
         if env.get("PACKAGESENTINEL_ALLOW_REVIEW") != "1":
             print("PackageSentinel gate: REVIEW/INCOMPLETE - install prevented "

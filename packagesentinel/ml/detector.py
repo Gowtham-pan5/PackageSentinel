@@ -8,6 +8,8 @@ artifact carries a model card stating what it was trained on.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import hmac
 import json
 import math
 from pathlib import Path
@@ -43,6 +45,15 @@ class PredictionResult:
     top_contributing_features: Dict[str, float]
     missing_features: List[str] = field(default_factory=list)
     imputed_features: List[str] = field(default_factory=list)
+
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _is_missing(value: Any) -> bool:
@@ -82,7 +93,7 @@ class CalibratedMalwareDetector:
         row = []
         for col in FEATURE_COLUMNS:
             value = features.get(col)
-            if _is_missing(value):
+            if value is None or (isinstance(value, float) and math.isnan(value)):
                 row.append(float(medians[col]) if medians and col in medians else np.nan)
             else:
                 row.append(float(value))
@@ -200,14 +211,39 @@ class CalibratedMalwareDetector:
             "model": self.model,
             "model_card": self.model_card,
         }
-        joblib.dump(artifact, output_dir / "calibrated_rf_v1.joblib")
+        model_file = output_dir / "calibrated_rf_v1.joblib"
+        joblib.dump(artifact, model_file)
+        digest = _sha256_file(model_file)
+        (output_dir / "calibrated_rf_v1.joblib.sha256").write_text(f"{digest}  {model_file.name}\n")
+        self.model_card["artifact_sha256"] = digest
         (output_dir / "validation_metrics.json").write_text(json.dumps(metrics, indent=2))
         (output_dir / "model_card.json").write_text(json.dumps(self.model_card, indent=2, default=str))
         return metrics
 
-    def load(self, model_path: Path) -> None:
-        """Load an artifact. Only load joblib files from trusted sources:
-        unpickling is code execution."""
+    def load(
+        self,
+        model_path: Path,
+        expected_sha256: Optional[str] = None,
+        verify_sidecar: bool = True,
+    ) -> None:
+        """Load an artifact after optional SHA-256 integrity verification.
+        Only load joblib files from trusted sources: unpickling is code execution."""
+        model_path = Path(model_path)
+        expected = expected_sha256.strip().lower() if expected_sha256 else None
+        if expected is None and verify_sidecar:
+            sidecar = model_path.with_name(model_path.name + ".sha256")
+            if sidecar.exists():
+                first = sidecar.read_text(encoding="utf-8").strip().split()
+                if not first:
+                    raise ValueError(f"Empty SHA-256 sidecar file: {sidecar}; refusing to load")
+                expected = first[0].lower()
+        if expected is not None:
+            actual = _sha256_file(model_path).lower()
+            if not hmac.compare_digest(actual, expected):
+                raise ValueError(
+                    f"Model artifact SHA-256 mismatch for {model_path.name}: "
+                    f"expected {expected}, got {actual}; refusing to unpickle"
+                )
         artifact = joblib.load(model_path)
         if isinstance(artifact, dict) and "model" in artifact:
             columns = artifact.get("feature_columns")

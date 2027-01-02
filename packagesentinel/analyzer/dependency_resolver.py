@@ -564,7 +564,9 @@ def _lockfile_node(name: str, version, resolved, integrity, depth: int) -> Dict:
             node["registry_host_ok"] = True
         except Exception as exc:
             node["registry_host_ok"] = False
-            node["warnings"].append(
+            warnings_list = node.setdefault("warnings", [])
+            assert isinstance(warnings_list, list)
+            warnings_list.append(
                 f"resolved URL is not an allowlisted registry artifact URL: {exc}")
     return node
 
